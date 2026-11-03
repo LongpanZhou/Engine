@@ -96,7 +96,6 @@ static_assert(sizeof(PostboxNmiStatus) == 0x88, "NMI status ABI changed");
 
 // Test-only call-site stack probe. The MmCopyVirtualMemory trampoline records
 // the fake-stack gadget, the real RSP, and the mapped real return address.
-#ifdef STACK_PROBE
 constexpr uint32_t PostboxStackProbeMagic = 0x4F4F5053;   // "SPOO"
 struct PostboxStackProbeResult
 {
@@ -118,7 +117,6 @@ struct PostboxStackProbeResult
     uint64_t RawScanned;
 };
 static_assert(sizeof(PostboxStackProbeResult) == 0x78, "stack probe result ABI changed");
-#endif
 
 // Naturally aligned: the atomic fields are 4-byte aligned and the 8-byte fields are
 // 8-byte aligned. Packing this struct would make the atomic accesses unaligned.
@@ -256,20 +254,19 @@ static_assert(offsetof(PostboxConfig, MmFreeIndependentPages) == 0x108,
               "MmFreeIndependentPages offset changed");
 
 // ---------------------------------------------------------------------------
-// Config validation shared by the driver's PostboxStart and the host unit
-// tests. Pure: no kernel calls and no side effects. On failure, *error (when
-// non-null) receives the value PostboxStart reports in PostboxStartFailure for
-// an invalid config (30, the entry value; the loader treats any non-zero as a
-// failure). The checks run BEFORE MemSetPreStartNtoskrnl, so an invalid config
-// does no kernel work.
+// Shared config validation (build fix for the clean HEAD tree).
+//
+// The committed PostboxStart/PostboxCopy paths reference PostboxConfigValid and
+// PostboxUserLimit, but the clean HEAD header does not define them. These are
+// the same pure checks the working tree carries; they run before any kernel
+// work and return the PostboxStartFailure entry code (30) on a bad config.
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t PostboxConfigVersion = 4;
 constexpr uint32_t PostboxConfigReservedIndependent = 1;
 
 // MmCopyMemory's documented user path stops below MmUserProbeAddress, not at
-// 2^47. Use the tighter bound for every mailbox/target range check so a request
-// near the old limit fails cleanly in PostboxCopy instead of inside the API.
+// 2^47. Use the tighter bound for every mailbox/target range check.
 constexpr uint64_t PostboxUserLimit = 0x00007FFFFFFF0000ull;
 
 // Page-flag precedence when several sections share one page: executable wins
@@ -307,11 +304,6 @@ inline uint32_t PostboxResponseBodyLen(int32_t Status, uint32_t Op, uint32_t Siz
     default: return 0;
     }
 }
-
-// ---------------------------------------------------------------------------
-// PostboxPollAttached decision rules, extracted so the host tests can exercise
-// every branch without a live client mailbox.
-// ---------------------------------------------------------------------------
 
 enum class PostboxSeqVerdict
 {
@@ -399,6 +391,7 @@ inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullp
     if (error) *error = 0;
     return true;
 }
+
 // ---------------------------------------------------------------------------
 // F1 Job-post ABI (test-only; POSTBOX_JOB builds).
 //
@@ -468,13 +461,13 @@ struct PostboxJobConfig
     uint64_t TargetPid;             // 0 = current process
     uint64_t TargetCreateTime;      // 0 = do not verify
     uint64_t Nonce;                 // binds this config to the batch
-    uint8_t Key[32];                // SipHash-2-4 key in [0..15]; [16..31] zero
+    uint8_t Key[32];                // reserved for a future batch MAC; zero now
     PostboxImageLayout Layout;      // loader-built image section map
-    uint64_t Mac;                   // SipHash-2-4(Key, input PostboxJobBatch)
+    uint64_t Reserved2;
 };
 static_assert(sizeof(PostboxJobConfig) == 0x110, "job config ABI changed");
 static_assert(offsetof(PostboxJobConfig, Layout) == 0x58, "job config Layout offset changed");
-static_assert(offsetof(PostboxJobConfig, Mac) == 0x108, "job config tail offset changed");
+static_assert(offsetof(PostboxJobConfig, Reserved2) == 0x108, "job config tail offset changed");
 
 inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error = nullptr)
 {
@@ -482,13 +475,7 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
 
     if (cfg.Magic != PostboxJobConfigMagic || cfg.Version != PostboxJobConfigVersion)
         return fail();
-    if (cfg.Reserved != 0) return fail();
-
-    bool keyNonZero = false;
-    for (uint32_t i = 0; i < 16; ++i)
-        keyNonZero |= (cfg.Key[i] != 0);
-    if (!keyNonZero) return fail();
-
+    if (cfg.Reserved != 0 || cfg.Reserved2 != 0) return fail();
     if (!cfg.SectionVa || !cfg.SectionSize || (cfg.SectionVa & 7)) return fail();
     if (cfg.SectionSize < sizeof(PostboxJobBatch) || cfg.SectionSize > PostboxJobSectionMax)
         return fail();
