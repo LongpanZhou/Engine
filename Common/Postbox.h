@@ -96,6 +96,7 @@ static_assert(sizeof(PostboxNmiStatus) == 0x88, "NMI status ABI changed");
 
 // Test-only call-site stack probe. The MmCopyVirtualMemory trampoline records
 // the fake-stack gadget, the real RSP, and the mapped real return address.
+#ifdef STACK_PROBE
 constexpr uint32_t PostboxStackProbeMagic = 0x4F4F5053;   // "SPOO"
 struct PostboxStackProbeResult
 {
@@ -117,6 +118,7 @@ struct PostboxStackProbeResult
     uint64_t RawScanned;
 };
 static_assert(sizeof(PostboxStackProbeResult) == 0x78, "stack probe result ABI changed");
+#endif
 
 // Naturally aligned: the atomic fields are 4-byte aligned and the 8-byte fields are
 // 8-byte aligned. Packing this struct would make the atomic accesses unaligned.
@@ -254,19 +256,20 @@ static_assert(offsetof(PostboxConfig, MmFreeIndependentPages) == 0x108,
               "MmFreeIndependentPages offset changed");
 
 // ---------------------------------------------------------------------------
-// Shared config validation (build fix for the clean HEAD tree).
-//
-// The committed PostboxStart/PostboxCopy paths reference PostboxConfigValid and
-// PostboxUserLimit, but the clean HEAD header does not define them. These are
-// the same pure checks the working tree carries; they run before any kernel
-// work and return the PostboxStartFailure entry code (30) on a bad config.
+// Config validation shared by the driver's PostboxStart and the host unit
+// tests. Pure: no kernel calls and no side effects. On failure, *error (when
+// non-null) receives the value PostboxStart reports in PostboxStartFailure for
+// an invalid config (30, the entry value; the loader treats any non-zero as a
+// failure). The checks run BEFORE MemSetPreStartNtoskrnl, so an invalid config
+// does no kernel work.
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t PostboxConfigVersion = 4;
 constexpr uint32_t PostboxConfigReservedIndependent = 1;
 
 // MmCopyMemory's documented user path stops below MmUserProbeAddress, not at
-// 2^47. Use the tighter bound for every mailbox/target range check.
+// 2^47. Use the tighter bound for every mailbox/target range check so a request
+// near the old limit fails cleanly in PostboxCopy instead of inside the API.
 constexpr uint64_t PostboxUserLimit = 0x00007FFFFFFF0000ull;
 
 // Page-flag precedence when several sections share one page: executable wins
@@ -304,6 +307,11 @@ inline uint32_t PostboxResponseBodyLen(int32_t Status, uint32_t Op, uint32_t Siz
     default: return 0;
     }
 }
+
+// ---------------------------------------------------------------------------
+// PostboxPollAttached decision rules, extracted so the host tests can exercise
+// every branch without a live client mailbox.
+// ---------------------------------------------------------------------------
 
 enum class PostboxSeqVerdict
 {
