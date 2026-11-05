@@ -1,31 +1,33 @@
 # Shadow-stack call/return thunks for mapped-to-mapped and mapped-to-nt calls.
 #
-# The caller does a normal `call PostboxSpoofCallN`. The thunk saves the real
-# mapped return address, the caller's post-call RSP, and the caller's R14 in
-# per-worker .data arrays, overwrites the visible return slot at [RSP] with an
-# nt `jmp [r14+0x83]` gadget, moves the target arguments into place, and jumps
-# to the target. The target's `ret` goes to the nt gadget, which jumps to
-# PostboxShadowReturn. That trampoline pops the shadow frame, restores RSP and
-# R14, and jumps to the real mapped return.
+# The caller does a normal `call PostboxSpoofCallN`. The thunk builds a private
+# frame below the caller's RSP, stores the real mapped return address, the
+# caller's post-call RSP, the caller's R14, and the previous R15 in it,
+# overwrites the visible return slot at [RSP] with an nt `jmp [r14-0x7d]`
+# gadget, moves the target arguments into place, and jumps to the target. The
+# target's `ret` goes to the nt gadget, which jumps to PostboxShadowReturn.
+# That trampoline finds the frame through R15, restores RSP/R14/R15, and jumps
+# to the real mapped return.
 #
 # Register discipline:
+#   - R15 is the current frame pointer; it is saved and restored across nesting.
 #   - The trampoline never touches RAX: the target's return value (AL for
 #     bool, EAX/RAX for integers) must survive the whole gadget chain.
-#   - The thunk's scratch lives in the g_PostboxShadowScratch .data array, not
-#     below RSP, so a device interrupt cannot corrupt it mid-thunk.
+#   - The frame lives below RSP; the visible return slot and stack arguments
+#     contain only nt gadget/values. The mapped return is a raw stack spill
+#     inside the frame (DV-22 residual), not a visible return slot.
 #
-# The visible stack therefore contains only nt gadgets and data; the mapped
-# return addresses live in .data, which is not part of the scanned thread
-# stack.
+# Per-call frame (F = RSP - 0x400):
+#   F+0x000  visible nt jump gadget
+#   F+0x100  real mapped return
+#   F+0x108  caller post-call RSP
+#   F+0x110  caller R14
+#   F+0x118  previous R15
+#   F+0x120  staged A1/A2/A3
+#   F+0x138  arity
+#   F+0x140  trampoline address slot
 
     .text
-
-# Per-worker return-address shadow (single worker, serialized by
-# PostboxInFlight; only the intra-image calls use this thunk):
-#   g_PostboxShadowRet[depth]  = real mapped return
-#   g_PostboxShadowRsp[depth]  = caller RSP + 8 (post-call RSP)
-#   g_PostboxShadowR14[depth]  = caller R14
-#   g_PostboxShadowScratch     = {arity, A1, A2, A3} staging slots
 
     .globl PostboxSpoofCall0
     .globl PostboxSpoofCall1

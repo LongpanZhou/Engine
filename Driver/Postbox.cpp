@@ -2895,9 +2895,8 @@ static void PostboxFreeStage()
 // item after the routine returns. The page is private RW/NX and no longer holds
 // the keys/config after this call.
 #ifdef STACK_SPOOF
-// Free the nonpaged shadow pool allocated at start. The return-address frames
-// live in .data; the pool only backs the worker's shadow-top marker, so it is
-// safe to release once the caller has quiesced the worker. Idempotent.
+// Clear the stack-spoof selector. There is no pool or resident array; each call
+// owns a stack frame and the worker is already quiesced. Idempotent.
 static void PostboxFreeShadow()
 {
     // DV-18: no resident arrays. Each call owns a stack frame; only the
