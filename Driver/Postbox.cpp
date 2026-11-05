@@ -56,7 +56,10 @@ static_assert(sizeof(PostboxWork) == 0x20, "WORK_QUEUE_ITEM layout changed");
 struct PostboxWorkContext
 {
     uint64_t Entry;                     // 0x00: nt work thunk target
-    uint8_t Pad0[0x80];                 // 0x08..0x87
+    void* Process;                      // 0x08: cached mailbox EPROCESS
+    uint8_t* Stage;                     // 0x10: independent NX stage
+    uint64_t StageIndependent;          // 0x18
+    uint8_t Pad0[0x68];                 // 0x20..0x87
     PostboxWork QueueWork;              // 0x88: item queued by PfSnPowerBoostDpc
     PostboxTimer Timer;                 // 0xA8: KTIMER, same pool block
     PostboxDpc Dpc;                     // 0xE8: KDPC, same pool block
@@ -2982,12 +2985,22 @@ static void PostboxWipe(void* Data, size_t Size)
 // is cleared so a later stop/watchdog path cannot double-free.
 static void PostboxFreeStage()
 {
-    if (!PostboxStatePtr || !PostboxStatePtr->Stage) return;
-    PostboxWipe(PostboxStatePtr->Stage, StageAllocBytes);
-    if (PostboxStatePtr->StageIndependent && g_MmFreeIndependentPages)
-        PostboxFreeIndependentPages(PostboxStatePtr->Stage, StageAllocBytes);
+    if (!PostboxStatePtr) return;
+    PostboxWorkContext* Ctx = PostboxStatePtr->WorkCtx;
+    uint8_t* Stage = Ctx ? Ctx->Stage : PostboxStatePtr->Stage;
+    const bool Independent = Ctx ? (Ctx->StageIndependent != 0)
+                                 : PostboxStatePtr->StageIndependent;
+    if (!Stage) return;
+    PostboxWipe(Stage, StageAllocBytes);
+    if (Independent && g_MmFreeIndependentPages)
+        PostboxFreeIndependentPages(Stage, StageAllocBytes);
     else
-        PostboxFreePool(PostboxStatePtr->Stage);
+        PostboxFreePool(Stage);
+    if (Ctx)
+    {
+        Ctx->Stage = nullptr;
+        Ctx->StageIndependent = 0;
+    }
     PostboxStatePtr->Stage = nullptr;
     PostboxStatePtr->StageIndependent = false;
 }
@@ -3218,7 +3231,9 @@ static void PostboxReleaseProcess()
     if (__atomic_load_n(&PostboxPollRefs, __ATOMIC_ACQUIRE) != 0)
         return;
 
-    void* Process = PostboxStatePtr->Process;
+    PostboxWorkContext* Ctx = PostboxStatePtr->WorkCtx;
+    void* Process = Ctx ? Ctx->Process : PostboxStatePtr->Process;
+    if (Ctx) Ctx->Process = nullptr;
     PostboxStatePtr->Process = nullptr;
     if (Process && g_ObDereferenceObject)
         PostboxDereferenceObject(Process);
@@ -3423,6 +3438,12 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     PostboxKeyGuard KeyGuard;
 
+    // The stage and process pointers live in the detached KFWk block, not in
+    // the state page. Keep the stage address in a local for the poll body.
+    PostboxWorkContext* const W = PostboxStatePtr->WorkCtx;
+    if (!W || !W->Stage) return;
+    uint8_t* const Stage = W->Stage;
+
     PostboxHeader Sealed{};
     if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &Sealed, sizeof(Sealed), false))
     {
@@ -3550,11 +3571,11 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     const address DataVa = (address) BufferVa;
     if (BodyLen != 0 &&
-        !PostboxCopySpoof(MailboxProcess, DataVa, PostboxStatePtr->Stage, BodyLen, false))
+        !PostboxCopySpoof(MailboxProcess, DataVa, Stage, BodyLen, false))
     {
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
-        PostboxWipe(PostboxStatePtr->Stage, BodyLen);
+        PostboxWipe(Stage, BodyLen);
         PostboxDeadTick();
         PostboxIdleTick();
         return;
@@ -3562,13 +3583,13 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     uint8_t Tag[16];
     pb::MacRequestTag(Tag, KeyGuard.Keys, PostboxStatePtr->SessionId, Seq, Nonce, Op,
-                      reinterpret_cast<const uint8_t*>(&Sealed), PostboxStatePtr->Stage, BodyLen);
+                      reinterpret_cast<const uint8_t*>(&Sealed), Stage, BodyLen);
     if (!pb::Mac128Equal(Tag, Sealed.Mac))
     {
         if (PostboxStatePtr->AuthFailures != 0xFFFFFFFFu) ++PostboxStatePtr->AuthFailures;
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
-        PostboxWipe(PostboxStatePtr->Stage, BodyLen);
+        PostboxWipe(Stage, BodyLen);
         PostboxDeadTick();
         PostboxIdleTick();
         return;
@@ -3609,20 +3630,20 @@ static void PostboxPollAttached(void* MailboxProcess)
         }
         else if (Op == pb_write)
         {
-            pb::OpenRequestBody(PostboxStatePtr->Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
+            pb::OpenRequestBody(Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
             const bool Ok = PostboxCopySpoof(MailboxProcess, (address) Address,
-                                        PostboxStatePtr->Stage, Size, true);
+                                        Stage, Size, true);
             Status = Ok ? 0 : (int32_t) 0xC0000005;
-            PostboxWipe(PostboxStatePtr->Stage, Size);
+            PostboxWipe(Stage, Size);
         }
         else
         {
             const bool Ok = PostboxCopySpoof(MailboxProcess, (address) Address,
-                                        PostboxStatePtr->Stage, Size, false);
+                                        Stage, Size, false);
             if (Ok)
             {
-                pb::SealResponseBody(PostboxStatePtr->Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
-                ResponseBody = PostboxStatePtr->Stage;
+                pb::SealResponseBody(Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
+                ResponseBody = Stage;
                 ResponseLen = Size;
             }
             else
@@ -3685,10 +3706,10 @@ static void PostboxPollAttached(void* MailboxProcess)
             }
             if (Status == 0)
             {
-                __builtin_memcpy(PostboxStatePtr->Stage, &NmiCount, sizeof(NmiCount));
-                pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(NmiCount), KeyGuard.Keys,
+                __builtin_memcpy(Stage, &NmiCount, sizeof(NmiCount));
+                pb::SealResponseBody(Stage, sizeof(NmiCount), KeyGuard.Keys,
                                      PostboxStatePtr->SessionId, Nonce);
-                ResponseBody = PostboxStatePtr->Stage;
+                ResponseBody = Stage;
                 ResponseLen = sizeof(NmiCount);
             }
         }
@@ -3714,11 +3735,11 @@ static void PostboxPollAttached(void* MailboxProcess)
             }
             else
             {
-                __builtin_memcpy(PostboxStatePtr->Stage, &Result, sizeof(Result));
-                pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(Result),
+                __builtin_memcpy(Stage, &Result, sizeof(Result));
+                pb::SealResponseBody(Stage, sizeof(Result),
                                      KeyGuard.Keys, PostboxStatePtr->SessionId,
                                      Nonce);
-                ResponseBody = PostboxStatePtr->Stage;
+                ResponseBody = Stage;
                 ResponseLen = sizeof(Result);
             }
         }
@@ -3756,11 +3777,11 @@ static void PostboxPollAttached(void* MailboxProcess)
             ? (uint64_t) (uintptr_t) PostboxStatePtr->Dpc->DeferredContext : 0;
         St.DpcEntry = PostboxStatePtr->WorkCtx
             ? (uint64_t) (uintptr_t) PostboxStatePtr->WorkCtx->QueueWork.WorkerRoutine : 0;
-        __builtin_memcpy(PostboxStatePtr->Stage, &St, sizeof(St));
-        pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(St),
+        __builtin_memcpy(Stage, &St, sizeof(St));
+        pb::SealResponseBody(Stage, sizeof(St),
                              KeyGuard.Keys, PostboxStatePtr->SessionId,
                              Nonce);
-        ResponseBody = PostboxStatePtr->Stage;
+        ResponseBody = Stage;
         ResponseLen = sizeof(St);
     }
 #endif
@@ -3779,11 +3800,11 @@ static void PostboxPollAttached(void* MailboxProcess)
         }
         else
         {
-            __builtin_memcpy(PostboxStatePtr->Stage, &Result, sizeof(Result));
-            pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(Result),
+            __builtin_memcpy(Stage, &Result, sizeof(Result));
+            pb::SealResponseBody(Stage, sizeof(Result),
                                  KeyGuard.Keys, PostboxStatePtr->SessionId,
                                  Nonce);
-            ResponseBody = PostboxStatePtr->Stage;
+            ResponseBody = Stage;
             ResponseLen = sizeof(Result);
         }
     }
@@ -3804,7 +3825,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
-        PostboxWipe(PostboxStatePtr->Stage, BodyBytes);
+        PostboxWipe(Stage, BodyBytes);
         return;
     }
     if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Current),
@@ -3815,7 +3836,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
-        PostboxWipe(PostboxStatePtr->Stage, BodyBytes);
+        PostboxWipe(Stage, BodyBytes);
         return;
     }
     if (Current.Seq != Seq || Current.Nonce != Nonce)
@@ -3824,7 +3845,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
-        PostboxWipe(PostboxStatePtr->Stage, BodyBytes);
+        PostboxWipe(Stage, BodyBytes);
         return;
     }
     }
@@ -3836,7 +3857,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     else
     {
     }
-    PostboxWipe(PostboxStatePtr->Stage, BodyBytes);
+    PostboxWipe(Stage, BodyBytes);
 
     if (Op == pb_stop)
     {
@@ -3902,7 +3923,8 @@ static void PostboxPoll()
     }
 
     // The EPROCESS reference and create-time check were done once in PostboxStart.
-    void* Process = PostboxStatePtr->Process;
+    // The pointer lives in the KFWk block, not the state page.
+    void* Process = PostboxStatePtr->WorkCtx ? PostboxStatePtr->WorkCtx->Process : nullptr;
     if (!Process)
     {
         PostboxDeadTick();
@@ -4220,11 +4242,22 @@ bool PostboxStart(const PostboxConfig* Config)
         if (!Ctx)
         {
             print(ERROR("Postbox: work context allocation failed"));
+            PostboxFreeStage();
+            PostboxReleaseProcess();
             PostboxFreeStatePage();
             return false;
         }
         __builtin_memset(Ctx, 0, sizeof(*Ctx));
         Ctx->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
+        // #8: relocate the process/stage anchors out of the state page. The
+        // block is already the live object graph root; the state page keeps
+        // only ImportBase and WorkCtx.
+        Ctx->Process = PostboxStatePtr->Process;
+        Ctx->Stage = PostboxStatePtr->Stage;
+        Ctx->StageIndependent = PostboxStatePtr->StageIndependent ? 1 : 0;
+        PostboxStatePtr->Process = nullptr;
+        PostboxStatePtr->Stage = nullptr;
+        PostboxStatePtr->StageIndependent = false;
         PostboxStatePtr->WorkCtx = Ctx;
         // The timer/DPC now live in the same KFWk block, so the timer table
         // points at pool, not at the unbacked state page. No new tag/block.
@@ -4438,9 +4471,16 @@ bool VerifyPostboxStateWipe()
     }
 
     if (!PostboxStatePtr->SessionId || !PostboxStatePtr->MailboxVa ||
-        !PostboxStatePtr->Stage || !PostboxStatePtr->Process)
+        !PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->Stage ||
+        !PostboxStatePtr->WorkCtx->Process)
     {
         print(ERROR("VerifyPostboxStateWipe: start state incomplete"));
+        Ok = false;
+    }
+    // #8: the live stage/process pointers must not remain in the state page.
+    if (PostboxStatePtr->Stage || PostboxStatePtr->Process)
+    {
+        print(ERROR("VerifyPostboxStateWipe: stage/process anchors still in the state page"));
         Ok = false;
     }
     if (!PostboxStatePtr->Imports.MmCopyVirtualMemory ||
@@ -4791,12 +4831,12 @@ bool VerifyPostboxStage()
     }
 
     bool Ok = true;
-    if (!PostboxStatePtr->Stage)
+    if (!PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->Stage)
     {
         print(ERROR("VerifyPostboxStage: stage is null"));
         Ok = false;
     }
-    if (!PostboxStatePtr->StageIndependent)
+    if (!PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->StageIndependent)
     {
         print(ERROR("VerifyPostboxStage: stage is not an independent allocation"));
         Ok = false;
