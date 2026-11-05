@@ -62,87 +62,71 @@ PostboxSpoofCall7:
 
 PostboxShadowCall:
     # Entry: eax=arity, rcx=target, rdx=A1, r8=A2, r9=A3, [rsp]=real return.
-    # DV-18: the shadow arrays live at g_PostboxShadowState + 0x800, not in .data.
+    # DV-18: no resident shadow arrays. Each call builds a private frame below
+    # the caller's RSP; the frame is found again through R15 at return time.
     movq %rcx, %r10                 # target
-    movq g_PostboxShadowState(%rip), %r11
-    testq %r11, %r11
-    jz 7f
-    addq $0x800, %r11
-    movl %eax, 0x600(%r11)          # arity
-    movq %rdx, 0x608(%r11)          # A1
-    movq %r8, 0x610(%r11)           # A2
-    movq %r9, 0x618(%r11)           # A3
+    leaq -0x400(%rsp), %r11         # F (RSP%16 stays 8)
+    movl %eax, %ecx                 # arity
 
-    # Save real return, caller RSP+8, and caller R14 at the current depth.
-    movq g_PostboxShadowDepth(%rip), %rcx
-    leaq 0x000(%r11), %rax
-    movq (%rsp), %rdx
-    movq %rdx, (%rax,%rcx,8)
-    leaq 0x200(%r11), %rax
-    leaq 8(%rsp), %rdx
-    movq %rdx, (%rax,%rcx,8)
-    leaq 0x400(%r11), %rax
-    movq %r14, (%rax,%rcx,8)
-    incq g_PostboxShadowDepth(%rip)
+    # Frame metadata, above the target's shadow space and stack arguments.
+    movq (%rsp), %rax
+    movq %rax, 0x100(%r11)          # real return
+    leaq 8(%rsp), %rax
+    movq %rax, 0x108(%r11)          # caller post-call RSP
+    movq %r14, 0x110(%r11)          # caller R14
+    movq %r15, 0x118(%r11)          # previous R15
+    movq %rdx, 0x120(%r11)          # staged A1
+    movq %r8, 0x128(%r11)           # staged A2
+    movq %r9, 0x130(%r11)           # staged A3
+    movl %ecx, 0x138(%r11)          # arity
+    leaq PostboxShadowReturn(%rip), %rax
+    movq %rax, 0x140(%r11)          # trampoline address for the gadget
 
-    # Visible return = nt jump gadget; r14 -> trampoline address slot.
+    # Visible return = nt jump gadget; r14 points at the frame's trampoline slot.
     movq g_PostboxShadowJumpGadget(%rip), %rax
-    movq %rax, (%rsp)
-    leaq g_PostboxShadowReturn(%rip), %r14
-    addq $0x7d, %r14                # [r14-0x7d] = g_PostboxShadowReturn
+    movq %rax, 0(%r11)
+    leaq 0x140(%r11), %r14
+    addq $0x7d, %r14                # [r14-0x7d] = trampoline address
 
     # Arity-dependent stack arguments: A4 -> R9, then shift A5/A6/A7 down one
-    # slot so the target sees them at RSP+0x28/0x30/0x38. RAX is free scratch.
-    movl 0x600(%r11), %r11d         # arity (zero-extends, drops the base)
-    cmpl $4, %r11d
+    # slot so the target sees them at RSP+0x28/0x30/0x38.
+    cmpl $4, %ecx
     jb 1f
     movq 0x28(%rsp), %r9            # A4 -> target R9
 1:
-    cmpl $5, %r11d
+    cmpl $5, %ecx
     jb 2f
     movq 0x30(%rsp), %rax           # A5 -> A4 slot
-    movq %rax, 0x28(%rsp)
+    movq %rax, 0x28(%r11)
 2:
-    cmpl $6, %r11d
+    cmpl $6, %ecx
     jb 3f
     movq 0x38(%rsp), %rax           # A6 -> A5 slot
-    movq %rax, 0x30(%rsp)
+    movq %rax, 0x30(%r11)
 3:
-    cmpl $7, %r11d
+    cmpl $7, %ecx
     jb 4f
     movq 0x40(%rsp), %rax           # A7 -> A6 slot
-    movq %rax, 0x38(%rsp)
+    movq %rax, 0x38(%r11)
 4:
-    # Restore the register arguments from the staging slots and jump.
-    movq g_PostboxShadowState(%rip), %r11
-    testq %r11, %r11
-    jz 7f
-    addq $0x800, %r11
-    movq 0x608(%r11), %rcx          # A1
-    movq 0x610(%r11), %rdx          # A2
-    movq 0x618(%r11), %r8           # A3
-7:
+    # Restore the register arguments, switch to the frame stack, and jump.
+    movq 0x120(%r11), %rcx          # A1
+    movq 0x128(%r11), %rdx          # A2
+    movq 0x130(%r11), %r8           # A3
+    movq %r11, %r15                 # frame pointer
+    movq %r11, %rsp
     jmp *%r10
 
-# Return trampoline. Entered via the nt `jmp [r14+0x83]` gadget with RSP at the
-# target's post-ret value (R+8). Pops the return-address shadow frame, restores
-# RSP and R14, and jumps to the real mapped return. RAX is never touched: the
-# target's return value must survive. RDX/RCx/R10 are volatile scratch.
+# Return trampoline. Entered via the nt `jmp [r14-0x7d]` gadget with R15 = the
+# call frame and RSP at the frame's post-ret value (F+8). Restores the caller
+# state and jumps to the real mapped return. RAX is never touched.
     .globl PostboxShadowReturn
 PostboxShadowReturn:
-    decq g_PostboxShadowDepth(%rip)
-    movq g_PostboxShadowDepth(%rip), %rcx
-    movq g_PostboxShadowState(%rip), %rdx
-    testq %rdx, %rdx
-    jz 1f
-    addq $0x800, %rdx
-    movq 0x000(%rdx,%rcx,8), %r10   # real return
-    movq 0x200(%rdx,%rcx,8), %rsp   # caller RSP + 8
-    movq 0x400(%rdx,%rcx,8), %r14   # caller R14
+    movq 0x100(%r15), %r10          # real return
+    movq 0x108(%r15), %rsp          # caller post-call RSP
+    movq 0x110(%r15), %r14          # caller R14
+    movq 0x118(%r15), %r15          # previous R15
     jmp *%r10
-1:
-    # State gone during teardown: fall back to the current stack.
-    ret
 
 # Stable MmCopyVirtualMemory fake-stack stub. Kept separate from the shadow
 # thunk so kernel APIs with complex arguments are not run on the shadow path.

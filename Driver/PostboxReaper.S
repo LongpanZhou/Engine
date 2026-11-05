@@ -39,7 +39,6 @@ PostboxWorkEntry:
     movq g_PostboxShadowJumpGadget(%rip), %rax
     testq %rax, %rax
     jz 2f
-    movq $0, g_PostboxShadowDepth(%rip)
     movl $1, g_PostboxShadowActive(%rip)
 2:
     leaq -0x60(%r12), %rsp
@@ -63,7 +62,6 @@ PostboxWorkEntry:
 
 PostboxWorkEpilogue:
     movl $0, g_PostboxShadowActive(%rip)
-    movq $0, g_PostboxShadowDepth(%rip)
     movq %r12, %rsp
     popq %r12
     subq $8, %rsp

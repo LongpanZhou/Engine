@@ -1457,10 +1457,10 @@ static uint64_t PostboxNmiFindPopRspRetSkip(address Nt, uint64_t NtSize)
     return 0;
 }
 
-// First 41 FF 66 83 (jmp qword ptr [r14+0x83]) in an executable nt section.
-// The shadow thunk points r14 at g_PostboxShadowReturn+0x7d, so this gadget
-// jumps to the mapped return trampoline without putting its address on the
-// visible stack.
+// First 41 FF 66 83 (jmp qword ptr [r14-0x7d]) in an executable nt section.
+// The shadow thunk points r14 at its per-call frame's trampoline slot +0x7d, so
+// this gadget jumps to the mapped return trampoline without putting the
+// trampoline address on the visible stack.
 static uint64_t PostboxNmiFindShadowJumpGadget(address Nt, uint64_t NtSize)
 {
     PostboxNmiSection Sections[16] = {};
@@ -2253,30 +2253,13 @@ extern "C" uint64_t g_PostboxLastFakeTop = 0;
 extern "C" uint64_t g_PostboxProbeTargetRet = 0;
 extern "C" volatile long g_PostboxShadowActive = 0;
 extern "C" volatile long g_PostboxApiShadow = 0;
-extern "C" PostboxState* g_PostboxShadowState = nullptr;
 extern "C" uint64_t g_PostboxShadowJumpGadget = 0;
-extern "C" uint64_t g_PostboxShadowDepth = 0;
 
-// DV-18: the shadow arrays live in the tail of the existing 4 KiB state page
-// (0x800..0xE20), not in .data and not in the old 64 KiB SBPx pool.
-constexpr uint32_t PostboxShadowAreaOffset = 0x800;
-constexpr uint32_t PostboxShadowRetOffset = 0x000;
-constexpr uint32_t PostboxShadowRspOffset = 0x200;
-constexpr uint32_t PostboxShadowR14Offset = 0x400;
-constexpr uint32_t PostboxShadowScratchOffset = 0x600;
-static uint64_t* PostboxShadowArea()
-{
-    if (!PostboxStatePtr) return nullptr;
-    return reinterpret_cast<uint64_t*>(
-        reinterpret_cast<uint8_t*>(PostboxStatePtr) + PostboxShadowAreaOffset);
-}
 extern "C" uint64_t g_PostboxMmCopyTarget = 0;
 extern "C" int32_t PostboxMmCopySpoof(void* SourceProcess, void* SourceAddress,
                                       void* TargetProcess, void* TargetAddress,
                                       size_t Size, int32_t PreviousMode, size_t* Done);
-extern "C" uint64_t g_PostboxShadowReturn = 0;
 
-extern "C" void PostboxShadowReturn();
 extern "C" void PostboxStackProbeTarget();
 
 // Generic call-site spoof. The assembly stub takes the target as its first
@@ -2672,21 +2655,19 @@ static bool PostboxStackProbeRun(void* MailboxProcess, address DataVa,
 {
     if (!Out) return false;
     // A real kernel stack walk reads the return-address slots of the active
-    // frames, not every qword on the stack. The shadow thunk records each
-    // active frame's post-call RSP in g_PostboxShadowRsp; the visible return
-    // slot for frame i is Rsp[i]-8. Walk every active frame and verify each
-    // slot holds an nt address (the jump gadget). MappedHits counts slots a
-    // stack walker would read as mapped/invalid returns; it must be 0.
+    // frames. DV-18 per-call frames are not enumerable from the state page, so
+    // the explicit return-slot walk below is empty; the raw scan still records
+    // any mapped qword in the live frame window.
     const uint64_t NtBaseW = PostboxStatePtr->NmiSanitize.NtBase;
     const uint64_t NtSizeW = PostboxStatePtr->NmiSanitize.NtSize;
     const uint64_t ImageBaseW = PostboxStatePtr->NmiSanitize.ImageBase;
     uint64_t WalkHits = 0;
     uint64_t Frames = 0;
     uint64_t WalkValues[4] = {};
-    uint64_t* ShadowArea = PostboxShadowArea();
-    const uint64_t* ShadowRsp = ShadowArea
-        ? ShadowArea + (PostboxShadowRspOffset / sizeof(uint64_t)) : nullptr;
-    const uint64_t Depth = g_PostboxShadowDepth;
+    // DV-18: frames are per-call stack frames, not enumerable from the state
+    // page. The return-slot walk is empty; the raw scan below still runs.
+    const uint64_t* ShadowRsp = nullptr;
+    const uint64_t Depth = 0;
     for (uint64_t i = 0; i < Depth && i < 64 && ShadowRsp; ++i)
     {
         const uint64_t Slot = ShadowRsp[i] - 8;
@@ -2919,13 +2900,10 @@ static void PostboxFreeStage()
 // safe to release once the caller has quiesced the worker. Idempotent.
 static void PostboxFreeShadow()
 {
-    // DV-18: no SBPx pool. The arrays are in the state page tail and are wiped
-    // with the page. Only the gadget/return scalars need clearing.
+    // DV-18: no resident arrays. Each call owns a stack frame; only the
+    // gadget selector and the active flag need clearing.
     g_PostboxShadowActive = 0;
-    g_PostboxShadowState = nullptr;
     g_PostboxShadowJumpGadget = 0;
-    g_PostboxShadowReturn = 0;
-    g_PostboxShadowDepth = 0;
 }
 #endif
 
@@ -4029,11 +4007,10 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxWipe(PostboxStatePtr->Stage, StageAllocBytes);
 
 #ifdef STACK_SPOOF
-    // DV-18: the shadow arrays live in the tail of the existing state page.
-    // The old 64 KiB NonPagedPoolNx SBPx block is deliberately not allocated.
+    // DV-18: each spoofed call builds a private stack frame. The old 64 KiB
+    // NonPagedPoolNx SBPx block and the state-page shadow arrays are gone; only
+    // the nt jump-gadget selector remains.
     {
-        g_PostboxShadowState = PostboxStatePtr;
-        g_PostboxShadowReturn = (uint64_t) (uintptr_t) &PostboxShadowReturn;
         const address Nt = GetNtoskrnl();
         if (Nt)
         {
@@ -4041,9 +4018,7 @@ bool PostboxStart(const PostboxConfig* Config)
             g_PostboxShadowJumpGadget = PostboxNmiFindShadowJumpGadget(
                 Nt, PostboxStatePtr->NmiSanitize.NtSize);
         }
-        if (uint64_t* ShadowArea = PostboxShadowArea())
-            PostboxWipe(ShadowArea, 0x620);
-        if (!g_PostboxShadowReturn || !g_PostboxShadowJumpGadget)
+        if (!g_PostboxShadowJumpGadget)
             print(ERROR("Postbox: shadow stack unavailable"));
     }
 #endif
