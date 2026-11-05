@@ -24,6 +24,10 @@
     .text
     .globl PostboxWorkEntry
 PostboxWorkEntry:
+    # The nt DPC queues the item; mark in-flight here before any mapped work so
+    # the reaper cannot free the page under a just-started worker. The epilogue
+    # clears it.
+    movl $1, PostboxInFlight(%rip)
     # Keep kernel APCs disabled for the whole mapped work item. Detector APCs
     # stay queued until PostboxApcsNeutralizeAndEnable patches and releases
     # them in the epilogue.
