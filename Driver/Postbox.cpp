@@ -55,11 +55,10 @@ static_assert(sizeof(PostboxWork) == 0x20, "WORK_QUEUE_ITEM layout changed");
 struct PostboxWorkContext
 {
     uint64_t Entry;                     // 0x00: nt work thunk target
-    uint64_t State;                     // 0x08: resident state page (data)
-    PostboxWork Work;                   // 0x10: actual WORK_QUEUE_ITEM
-    uint64_t DpcEntry;                  // 0x30: nt DPC deref thunk target
+    PostboxWork Work;                   // 0x08: actual WORK_QUEUE_ITEM
+    uint64_t DpcEntry;                  // 0x28: nt DPC deref thunk target
 };
-static_assert(sizeof(PostboxWorkContext) == 0x38, "work context layout changed");
+static_assert(sizeof(PostboxWorkContext) == 0x30, "work context layout changed");
 
 using FnKeInitializeTimerEx = void (*)(PostboxTimer*, int32_t);
 using FnKeInitializeDpc = void (*)(PostboxDpc*, void (*)(void*, void*, void*, void*), void*);
@@ -2975,7 +2974,10 @@ static void PostboxFreeStatePage()
     PostboxWorkContext* Ctx = State->WorkCtx;
     State->WorkCtx = nullptr;
     if (Ctx && FreePool)
+    {
+        PostboxWipe(Ctx, sizeof(*Ctx));
         ((FnExFreePool) FreePool)(Ctx);
+    }
     PostboxWipe(State, 0x1000);
     if (Free)
         ((FnMmFreeIndependentPages) Free)(State, 0x1000);
@@ -3049,7 +3051,10 @@ extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan*
         PostboxWorkContext* Ctx = State->WorkCtx;
         State->WorkCtx = nullptr;
         if (Ctx && FreePool)
+        {
+            PostboxWipe(Ctx, sizeof(*Ctx));
             ((FnExFreePool) FreePool)(Ctx);
+        }
     }
 
     // Exchange first so a concurrent stop cannot free the same page twice. If a
@@ -4152,7 +4157,6 @@ bool PostboxStart(const PostboxConfig* Config)
         }
         __builtin_memset(Ctx, 0, sizeof(*Ctx));
         Ctx->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
-        Ctx->State = (uint64_t) (uintptr_t) PostboxStatePtr;
         Ctx->Work.WorkerRoutine = (void*) &PostboxWorkEntry;
         Ctx->Work.Parameter = Ctx;
         PostboxStatePtr->WorkCtx = Ctx;
