@@ -1,4 +1,4 @@
-﻿// Postbox command channel: a timer DPC queues a work item; the work item polls a mailbox
+// Postbox command channel: a timer DPC queues a work item; the work item polls a mailbox
 // in the client's own private memory. No section, no handle, no named object, no dedicated
 // thread. Included by main.cpp only when POSTBOX_CHANNEL is defined. The legacy
 // shared-memory channel (Channel.cpp) was removed; the job-only build excludes this file
@@ -3324,47 +3324,19 @@ extern "C" void PostboxWorkRoutine(void*)
 
 // The poll body. The caller has already attached the worker to MailboxProcess and
 // holds its reference; this routine must not dereference it.
-// TEMPORARY DIAGNOSTIC (not for product builds): counters written into the
-// loader's config page at +0x800. The loader reads them back with the provider
-// after entry, so this works even when user-memory copies fail.
-static uint64_t PostboxDiagBase()
-{
-    if (!PostboxStatePtr) return 0;
-    return *(volatile uint64_t*) ((uint8_t*) PostboxStatePtr + 0xF00);
-}
-
-static void PostboxDiagBump(uint32_t Slot)
-{
-    const uint64_t Base = PostboxDiagBase();
-    if (!Base) return;
-    __atomic_add_fetch((uint64_t*) (uintptr_t) (Base + (uint64_t) Slot * 8), 1,
-                       __ATOMIC_RELAXED);
-}
-
-static void PostboxDiagSet(uint32_t Slot, uint64_t Value)
-{
-    const uint64_t Base = PostboxDiagBase();
-    if (!Base) return;
-    *(volatile uint64_t*) (uintptr_t) (Base + (uint64_t) Slot * 8) = Value;
-}
-
 static void PostboxPollAttached(void* MailboxProcess)
 {
-    PostboxDiagBump(1);
     const uint64_t MailboxVa = PostboxStatePtr->MailboxVa;
     if (!MailboxVa) return;
 
     PostboxHeader Sealed{};
     if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &Sealed, sizeof(Sealed), false))
     {
-        PostboxDiagBump(2);
         PostboxWipe(&Sealed, sizeof(Sealed));
         PostboxDeadTick();
         PostboxIdleTick();
         return;
     }
-    PostboxDiagSet(16, MailboxVa);
-    PostboxDiagSet(20, 1);
 
     // DV-35/DV-47: the whole control block is sealed, so the sequence cannot
     // be read before decryption. Try the expected request nonce first; a
@@ -3393,8 +3365,6 @@ static void PostboxPollAttached(void* MailboxProcess)
             return;
         }
         if (PostboxStatePtr->AuthFailures != 0xFFFFFFFFu) ++PostboxStatePtr->AuthFailures;
-        PostboxDiagBump(4);
-        PostboxDiagSet(20, 103);
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
         PostboxDeadTick();
@@ -3403,11 +3373,6 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
 
     const uint32_t Seq = Plain.Seq;
-    PostboxDiagSet(20, 2);
-    PostboxDiagBump(3);
-    PostboxDiagSet(11, Plain.Nonce);
-    PostboxDiagSet(12, Seq);
-    PostboxDiagSet(13, Plain.Op);
     const bool SameSeq = (static_cast<int32_t>(Seq - PostboxStatePtr->LastSeq) == 0);
     const PostboxSeqVerdict SeqVerdict = PostboxSequenceVerdict(
         Seq, PostboxStatePtr->LastSeq, Plain.SessionId, PostboxStatePtr->SessionId,
@@ -3415,8 +3380,6 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     if (SeqVerdict == PostboxSeqVerdict::Reject)
     {
-        PostboxDiagBump(5);
-        PostboxDiagSet(20, 102);
         PostboxDeadTick();
         PostboxIdleTick();
         PostboxWipe(&Plain, sizeof(Plain));
@@ -3425,7 +3388,6 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
     if (SeqVerdict == PostboxSeqVerdict::Idle)
     {
-        PostboxDiagSet(20, 101);
         PostboxDeadReset();
         PostboxIdleTick();
         PostboxWipe(&Plain, sizeof(Plain));
@@ -3434,8 +3396,6 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
     if (SeqVerdict == PostboxSeqVerdict::AuthFailure || Plain.Nonce != PostboxStatePtr->LastNonce + 1)
     {
-        PostboxDiagBump(6);
-        PostboxDiagSet(20, 6);
         if (PostboxStatePtr->AuthFailures != 0xFFFFFFFFu) ++PostboxStatePtr->AuthFailures;
         PostboxDeadTick();
         PostboxIdleTick();
@@ -3445,7 +3405,6 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
 
     const uint32_t Op = Plain.Op;
-    PostboxDiagSet(20, 3);
     const uint32_t Size = Plain.Size;
     const uint64_t Address = Plain.Address;
     const bool KnownOp = Op == pb_ping || Op == pb_read || Op == pb_write || Op == pb_stop
@@ -3471,8 +3430,6 @@ static void PostboxPollAttached(void* MailboxProcess)
                             ;
     if (!PostboxRequestShapeOk(KnownOp, ZeroBodyOp, Op, Size, StageBytes, SameSeq))
     {
-        PostboxDiagBump(7);
-        PostboxDiagSet(20, 7);
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
         PostboxDeadTick();
@@ -3504,13 +3461,11 @@ static void PostboxPollAttached(void* MailboxProcess)
         return;
     }
 
-    PostboxDiagSet(20, 8);
     uint8_t Tag[16];
     pb::MacRequestTag(Tag, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Seq, Plain.Nonce, Op,
                       reinterpret_cast<const uint8_t*>(&Sealed), PostboxStatePtr->Stage, BodyLen);
     if (!pb::Mac128Equal(Tag, Sealed.Mac))
     {
-        PostboxDiagSet(20, 105);
         if (PostboxStatePtr->AuthFailures != 0xFFFFFFFFu) ++PostboxStatePtr->AuthFailures;
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
@@ -3522,11 +3477,8 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     // Authenticated. Consume the sequence/nonce before any response write: if the response
     // is lost, the client's next request is Seq + 1 and must not look like a replay.
-    PostboxDiagBump(8);
-    PostboxDiagSet(20, 9);
     PostboxStatePtr->LastSeq = Seq;
     PostboxStatePtr->LastNonce = Plain.Nonce;
-    PostboxDiagSet(20, 10);
     PostboxDeadReset();
     PostboxIdleTicks = 0;
     if (PostboxPeriodMs != 4)
@@ -3731,15 +3683,11 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     // Do not publish a response body after the client has moved on. This narrows the
     // timeout/body-overwrite race; the stage keeps the MAC and the published bytes identical.
-    PostboxDiagSet(20, 11);
-    PostboxDiagBump(23);
     PostboxHeader CurrentSealed{};
     PostboxHeader Current = CurrentSealed;
     if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &CurrentSealed,
                           sizeof(CurrentSealed), false))
     {
-        PostboxDiagBump(17);
-        PostboxDiagSet(20, 111);
         PostboxWipe(&Current, sizeof(Current));
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
         PostboxWipe(&Plain, sizeof(Plain));
@@ -3751,8 +3699,6 @@ static void PostboxPollAttached(void* MailboxProcess)
                                PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
                                Plain.Nonce))
     {
-        PostboxDiagBump(18);
-        PostboxDiagSet(20, 112);
         PostboxWipe(&Current, sizeof(Current));
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
         PostboxWipe(&Plain, sizeof(Plain));
@@ -3762,14 +3708,6 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
     if (Current.Seq != Seq || Current.Nonce != Plain.Nonce)
     {
-        PostboxDiagBump(19);
-        PostboxDiagSet(20, 113);
-        PostboxDiagSet(24, Current.Seq);
-        PostboxDiagSet(25, Current.Nonce);
-        PostboxDiagSet(26, Seq);
-        PostboxDiagSet(27, Plain.Nonce);
-        PostboxDiagSet(28, *(const uint64_t*) (const void*) &CurrentSealed);
-        PostboxDiagSet(29, *(const uint64_t*) (const void*) &Sealed);
         PostboxWipe(&Current, sizeof(Current));
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
         PostboxWipe(&Plain, sizeof(Plain));
@@ -3778,18 +3716,12 @@ static void PostboxPollAttached(void* MailboxProcess)
         return;
     }
 
-    PostboxDiagSet(20, 12);
-    PostboxDiagSet(14, (uint64_t) (uint32_t) Status);
     if (PostboxRespond(MailboxVa, Plain.BufferVa, MailboxProcess, Seq, Plain.Nonce, Op,
                        Status, ResponseBody, ResponseLen))
     {
-        PostboxDiagBump(9);
-        PostboxDiagSet(20, 13);
     }
     else
     {
-        PostboxDiagBump(10);
-        PostboxDiagSet(20, 14);
     }
     PostboxWipe(PostboxStatePtr->Stage, BodyBytes);
 
@@ -3945,13 +3877,6 @@ bool PostboxStart(const PostboxConfig* Config)
         return false;
     }
     PostboxWipe(PostboxStatePtr, 0x1000);
-    // TEMPORARY DIAGNOSTIC: the loader's config page tail (still mapped) holds
-    // poll counters the loader reads back through the provider.
-    *(volatile uint64_t*) ((uint8_t*) PostboxStatePtr + 0xF00) =
-        (uint64_t) (uintptr_t) Config + 0x800;   // TEMP diag
-    for (uint32_t i = 0; i < 32; ++i)            // TEMP diag: clean slate
-        *((volatile uint64_t*) (uintptr_t)
-          ((uint64_t) (uintptr_t) Config + 0x800 + (uint64_t) i * 8)) = 0;
     // C-01: move the pre-protection ntoskrnl/PTE/Pfn caches into the state page
     // and clear their .data slots before any later lookup runs.
     MemAdoptCaches(&PostboxStatePtr->Caches);
@@ -4214,8 +4139,6 @@ bool PostboxStart(const PostboxConfig* Config)
 
     print(INFO("Postbox: live, pid %u mailbox %p, 4 ms timer"),
           MailboxPid, (void*) (uintptr_t) PostboxStatePtr->MailboxVa);
-    PostboxDiagSet(0, 0x50445831ull);        // TEMP diag magic "PDX1"
-    PostboxDiagSet(16, PostboxStatePtr->MailboxVa);  // TEMP diag
     return true;
 }
 
