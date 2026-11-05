@@ -286,10 +286,6 @@ struct PostboxNmiSanitizeState
     uint64_t Register;
     uint64_t Deregister;
     uint64_t GetProc;
-#ifdef NMI_FRAME_FIRST
-    uint64_t ExtraHandles[16];
-    uint32_t ExtraCount;
-#endif
     uint32_t Active;
     uint32_t DetectorKind;   // 1 = nmi-callback-handler, 2 = unKover
     // N-10: the sanitizer can be ready but inactive when the detector is not
@@ -1745,14 +1741,21 @@ static void PostboxNmiMonitorStep(PostboxState* S)
         const uint64_t Fn = *(uint64_t*) (uintptr_t) (Head + 8);
         if (Fn != (uint64_t) (uintptr_t) &PostboxNmiSanitizeEntry &&
             S->NmiSanitize.DetectorBase &&
-            S->NmiSanitize.ExtraCount < 16)
+            S->NmiSanitize.Register && S->NmiSanitize.Deregister)
         {
             void* H = ((FnNmiRegister) S->NmiSanitize.Register)(
                 &PostboxNmiSanitizeEntry, nullptr);
             if (H)
             {
-                const uint32_t Idx = S->NmiSanitize.ExtraCount++;
-                S->NmiSanitize.ExtraHandles[Idx] = (uint64_t) (uintptr_t) H;
+                // Keep exactly one sanitizer node. Register the fresh head
+                // first, then release the previous node; a list walk sees at
+                // most the new node and the old one for the deregister window,
+                // not a growing pile of mapped callbacks.
+                const uint64_t Old = S->NmiSanitize.Handle;
+                S->NmiSanitize.Handle = (uint64_t) (uintptr_t) H;
+                if (Old && Old != S->NmiSanitize.Handle)
+                    ((FnNmiDeregister) S->NmiSanitize.Deregister)(
+                        (void*) (uintptr_t) Old);
             }
         }
     }
@@ -1890,13 +1893,6 @@ static void PostboxNmiSanitizeStop(PostboxState* S)
     MonitorDelay.QuadPart = -20 * 10000;
     PostboxDelayExecutionThread(0, 0, &MonitorDelay);
 
-#ifdef NMI_FRAME_FIRST
-    for (uint32_t i = 0; i < S->NmiSanitize.ExtraCount; ++i)
-        if (S->NmiSanitize.ExtraHandles[i] && S->NmiSanitize.Deregister)
-            ((FnNmiDeregister) S->NmiSanitize.Deregister)(
-                (void*) (uintptr_t) S->NmiSanitize.ExtraHandles[i]);
-    S->NmiSanitize.ExtraCount = 0;
-#endif
     if (S->NmiSanitize.Handle && S->NmiSanitize.Deregister)
     {
         const int32_t Status = ((FnNmiDeregister) S->NmiSanitize.Deregister)(
