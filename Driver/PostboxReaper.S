@@ -57,9 +57,16 @@ PostboxWorkEntry:
 1:
     subq $0x28, %rsp
     call PostboxWorkRoutine
+    call PostboxApcsNeutralizeAndEnable
+    call PostboxDrainThreadApcs
     movl $0, PostboxInFlight(%rip)
     addq $0x28, %rsp
-    ret
+    cmpl $0, PostboxTeardownPending(%rip)
+    je 3f
+    movq PostboxStatePtr(%rip), %rcx
+    testq %rcx, %rcx
+    jz 3f
+    jmp PostboxReaperEntry
 
 PostboxWorkEpilogue:
     movl $0, g_PostboxShadowActive(%rip)

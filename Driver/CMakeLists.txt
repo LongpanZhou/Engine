@@ -59,13 +59,18 @@ option(STACK_PROBE "Test-only in-driver stack probe" OFF)
 # thread loop, its start-address spoof, or the thread create/close imports.
 # Keep them available for test builds, but never in the stealth image.
 option(POSTBOX_KEEP_THREAD_SPOOF "Test-only legacy thread-spoof code" OFF)
+# The product has no backed NMI callback routine. Registering the mapped
+# PostboxNmiSanitizeEntry would put an unbacked pointer in
+# nt!KiNmiCallbackListHead, so the sanitizer fails closed unless a test build
+# explicitly opts into the old mapped-callback path.
+option(POSTBOX_NMI_ALLOW_MAPPED_CALLBACK "Test-only mapped NMI callback" OFF)
 
 # The job-only image deliberately has no Postbox state page, NMI machinery, or
 # stack-spoof trampolines. Refuse probe/NMI combinations instead of compiling a
 # job-only image that silently depends on the persistent code.
 if(POSTBOX_JOB_ONLY)
     foreach(_Probe POSTBOX_NMI T2_PROBE E3_DPC_PROBE NMI_PROBE STACK_PROBE
-                   POSTBOX_KEEP_THREAD_SPOOF)
+                   POSTBOX_KEEP_THREAD_SPOOF POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
         if(${_Probe})
             message(FATAL_ERROR "POSTBOX_JOB_ONLY cannot be combined with ${_Probe}")
         endif()
@@ -102,6 +107,9 @@ if(STACK_PROBE)
 endif()
 if(POSTBOX_KEEP_THREAD_SPOOF)
     list(APPEND VARIANT_DEFINES POSTBOX_KEEP_THREAD_SPOOF)
+endif()
+if(POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
+    list(APPEND VARIANT_DEFINES POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
 endif()
 
 # The persistent build needs the reaper/NMI/stack-spoof assembly. The job-only
