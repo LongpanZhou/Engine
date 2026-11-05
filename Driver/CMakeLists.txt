@@ -64,13 +64,19 @@ option(POSTBOX_KEEP_THREAD_SPOOF "Test-only legacy thread-spoof code" OFF)
 # nt!KiNmiCallbackListHead, so the sanitizer fails closed unless a test build
 # explicitly opts into the old mapped-callback path.
 option(POSTBOX_NMI_ALLOW_MAPPED_CALLBACK "Test-only mapped NMI callback" OFF)
+# The product refuses mid-function nt jmp-[rcx]/jmp-[rdx] gadgets: a strict
+# .pdata validator can flag them even though the opcode is in a module. The
+# test-only switch restores the old behaviour for lab runs on builds where no
+# function-entry thunk exists.
+option(POSTBOX_ALLOW_MID_FUNCTION_GADGETS "Test-only mid-function nt gadgets" OFF)
 
 # The job-only image deliberately has no Postbox state page, NMI machinery, or
 # stack-spoof trampolines. Refuse probe/NMI combinations instead of compiling a
 # job-only image that silently depends on the persistent code.
 if(POSTBOX_JOB_ONLY)
     foreach(_Probe POSTBOX_NMI T2_PROBE E3_DPC_PROBE NMI_PROBE STACK_PROBE
-                   POSTBOX_KEEP_THREAD_SPOOF POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
+                   POSTBOX_KEEP_THREAD_SPOOF POSTBOX_NMI_ALLOW_MAPPED_CALLBACK
+                   POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
         if(${_Probe})
             message(FATAL_ERROR "POSTBOX_JOB_ONLY cannot be combined with ${_Probe}")
         endif()
@@ -110,6 +116,9 @@ if(POSTBOX_KEEP_THREAD_SPOOF)
 endif()
 if(POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
     list(APPEND VARIANT_DEFINES POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
+endif()
+if(POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
+    list(APPEND VARIANT_DEFINES POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
 endif()
 
 # The persistent build needs the reaper/NMI/stack-spoof assembly. The job-only
