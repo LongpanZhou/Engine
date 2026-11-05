@@ -55,12 +55,17 @@ option(T2_PROBE "Test-only CPU-1 stale-TLB probe around KeIpiGenericCall" OFF)
 option(E3_DPC_PROBE "Test-only DPC-based CPU-1 stale-TLB probe" OFF)
 option(NMI_PROBE "Test-only NMI callback RIP/RSP probe" OFF)
 option(STACK_PROBE "Test-only in-driver stack probe" OFF)
+# The zero-thread product path does not use the preserved APC-stackwalk
+# thread loop, its start-address spoof, or the thread create/close imports.
+# Keep them available for test builds, but never in the stealth image.
+option(POSTBOX_KEEP_THREAD_SPOOF "Test-only legacy thread-spoof code" OFF)
 
 # The job-only image deliberately has no Postbox state page, NMI machinery, or
 # stack-spoof trampolines. Refuse probe/NMI combinations instead of compiling a
 # job-only image that silently depends on the persistent code.
 if(POSTBOX_JOB_ONLY)
-    foreach(_Probe POSTBOX_NMI T2_PROBE E3_DPC_PROBE NMI_PROBE STACK_PROBE)
+    foreach(_Probe POSTBOX_NMI T2_PROBE E3_DPC_PROBE NMI_PROBE STACK_PROBE
+                   POSTBOX_KEEP_THREAD_SPOOF)
         if(${_Probe})
             message(FATAL_ERROR "POSTBOX_JOB_ONLY cannot be combined with ${_Probe}")
         endif()
@@ -94,6 +99,9 @@ if(NMI_PROBE)
 endif()
 if(STACK_PROBE)
     list(APPEND VARIANT_DEFINES STACK_PROBE)
+endif()
+if(POSTBOX_KEEP_THREAD_SPOOF)
+    list(APPEND VARIANT_DEFINES POSTBOX_KEEP_THREAD_SPOOF)
 endif()
 
 # The persistent build needs the reaper/NMI/stack-spoof assembly. The job-only

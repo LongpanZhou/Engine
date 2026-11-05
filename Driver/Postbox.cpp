@@ -100,12 +100,14 @@ using FnMmCopyVirtualMemory = int32_t (*)(void* SourceProcess, void* SourceAddre
                                           size_t Size, int32_t PreviousMode, size_t* Done);
 using FnKeIpiGenericCall = uint64_t (*)(uint64_t (*)(uint64_t), uint64_t);
 using FnKeQueryInterruptTime = uint64_t (*)(uint64_t* PerformanceCounter);
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
 using FnPsLookupThreadByThreadId = int32_t (*)(void* ThreadId, void** Thread);
 using FnPsCreateSystemThread = int32_t (*)(void** ThreadHandle, uint32_t DesiredAccess,
                                            void* ObjectAttributes, void* ProcessHandle,
                                            void* ClientId, void* StartRoutine,
                                            void* StartContext);
 using FnZwClose = int32_t (*)(void* Handle);
+#endif
 
 static address g_KeInitializeTimerEx_Raw = 0;
 static address g_KeInitializeDpc_Raw = 0;
@@ -136,12 +138,12 @@ static address g_KeQueryInterruptTime_Raw = 0;
 
 static address g_MmCopyMemory = 0;
 static address g_MmCopyVirtualMemory_Raw = 0;
-// Preserved thread-start spoof and thread-creation helpers. The zero-thread
-// path does not call them, but the code remains available for the fallback
-// thread design and for experiments.
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
+// Test-only legacy thread-spoof path. Never compiled into the stealth image.
 static address g_PsCreateSystemThread_Raw = 0;
 static address g_ZwClose_Raw = 0;
 static address g_PsLookupThreadByThreadId_Raw = 0;
+#endif
 
 static volatile long PostboxRunning = 0;
 // Cleared by the assembly worker wrapper after PostboxWorkRoutine returns, so
@@ -210,14 +212,9 @@ struct PostboxImports
     address KeQueryInterruptTime;
 };
 
-// Preserved for the fallback thread design.
-struct PostboxClientId
-{
-    void* UniqueProcess;
-    void* UniqueThread;
-};
-
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
 [[maybe_unused]] static void PostboxSpoofThreadStart(void* ThreadId);
+#endif
 
 // NMI-gate imports. Kept in the state page so the NMI build's .data does not
 // carry eight ntoskrnl routine pointers. PostboxNmiInstall runs after the state
@@ -318,9 +315,9 @@ struct PostboxNmiSanitizeState
 };
 #endif
 
-#ifdef STACK_SPOOF
-// Preserved APC-stackwalk thread-loop context. The zero-thread design does not
-// start a loop, but the spoof fallback and experiments still use this layout.
+#if defined(STACK_SPOOF) && defined(POSTBOX_KEEP_THREAD_SPOOF)
+// Test-only APC-stackwalk thread-loop context. The zero-thread product path
+// does not compile this layout.
 struct PostboxThreadLoopContext
 {
     uint64_t State;
@@ -387,9 +384,8 @@ struct PostboxState
     // cannot shift the E3 probe result's fixed KD offset (0x308).
     PostboxNmiImports NmiImports;
 #endif
-#ifdef STACK_SPOOF
-    // Preserved for the fallback thread design; the zero-thread path does not
-    // consume these contexts.
+#if defined(STACK_SPOOF) && defined(POSTBOX_KEEP_THREAD_SPOOF)
+    // Test-only fallback thread contexts; not present in the stealth image.
     PostboxThreadLoopContext MonitorLoop;
     PostboxThreadLoopContext RefreshLoop;
 #endif
@@ -428,14 +424,18 @@ PostboxMemCaches* PostboxGetMemCaches()
 #define g_PsGetCurrentProcess (PostboxStatePtr->Imports.PsGetCurrentProcess)
 #define g_PsAcquireProcessExitSynchronization (PostboxStatePtr->Imports.PsAcquireProcessExitSynchronization)
 #define g_PsReleaseProcessExitSynchronization (PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization)
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
 #define g_PsCreateSystemThread (PostboxStatePtr->Imports.PsCreateSystemThread)
 #define g_ZwClose (PostboxStatePtr->Imports.ZwClose)
+#endif
 #define g_MmAllocateIndependentPages (PostboxStatePtr->Imports.MmAllocateIndependentPages)
 #define g_MmSetPageProtection (PostboxStatePtr->Imports.MmSetPageProtection)
 #define g_MmFreeIndependentPages (PostboxStatePtr->Imports.MmFreeIndependentPages)
 #define g_KeEnterCriticalRegion (PostboxStatePtr->Imports.KeEnterCriticalRegion)
 #define g_KeLeaveCriticalRegion (PostboxStatePtr->Imports.KeLeaveCriticalRegion)
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
 #define g_PsLookupThreadByThreadId (PostboxStatePtr->Imports.PsLookupThreadByThreadId)
+#endif
 #define g_KeQueryInterruptTime (PostboxStatePtr->Imports.KeQueryInterruptTime)
 
 #ifdef STACK_SPOOF
@@ -443,7 +443,9 @@ PostboxMemCaches* PostboxGetMemCaches()
 // the worker's stack-spoof setup and the preserved thread-loop fallback.
 extern "C" uint64_t g_PostboxPopRspRet;
 extern "C" uint64_t g_PostboxPopRspRetSkip;
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
 extern "C" void PostboxThreadLoop();
+#endif
 #endif
 
 // Defined with the other call-site wrappers below; declared here because the
@@ -1759,9 +1761,8 @@ static void PostboxNmiMonitorStep(PostboxState* S)
 
 #endif
 
-#ifdef STACK_SPOOF
-// Preserved APC-stackwalk thread-loop setup. The zero-thread path does not
-// create a loop, but the fallback thread design still uses this helper.
+#if defined(STACK_SPOOF) && defined(POSTBOX_KEEP_THREAD_SPOOF)
+// Test-only APC-stackwalk thread-loop setup; absent from the stealth image.
 [[maybe_unused]] static bool PostboxInitThreadLoop(PostboxThreadLoopContext* C,
                                                    PostboxState* S, uint64_t Step,
                                                    int64_t Interval)
@@ -2104,7 +2105,11 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     // image's .rdata carries neither plaintext nor ROT1-decipherable bytes. This is
     // anti-static-scan, not secrecy: decoded into stack buffers and wiped after the
     // resolve. The resolved pointers remain in .data.
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
     constexpr uint32_t ImportCount = 23;
+#else
+    constexpr uint32_t ImportCount = 20;
+#endif
     static constexpr EncodedName EncodedNames[] = {
         EncodeName("KeInitializeTimerEx"),
         EncodeName("KeInitializeDpc"),
@@ -2123,11 +2128,15 @@ static bool PostboxResolve(address* IpiGenericCallOut)
         EncodeName("PsGetCurrentProcess"),
         EncodeName("PsAcquireProcessExitSynchronization"),
         EncodeName("PsReleaseProcessExitSynchronization"),
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
         EncodeName("PsCreateSystemThread"),
         EncodeName("NtClose"),
+#endif
         EncodeName("KeEnterCriticalRegion"),
         EncodeName("KeLeaveCriticalRegion"),
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
         EncodeName("PsLookupThreadByThreadId"),
+#endif
         EncodeName("KeQueryInterruptTimePrecise"),
     };
     static_assert(sizeof(EncodedNames) / sizeof(EncodedNames[0]) == ImportCount,
@@ -2174,12 +2183,18 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     g_PsGetCurrentProcess_Raw = Functions[14];
     g_PsAcquireProcessExitSynchronization_Raw = Functions[15];
     g_PsReleaseProcessExitSynchronization_Raw = Functions[16];
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsCreateSystemThread_Raw = Functions[17];
     g_ZwClose_Raw = Functions[18];
     g_KeEnterCriticalRegion_Raw = Functions[19];
     g_KeLeaveCriticalRegion_Raw = Functions[20];
     g_PsLookupThreadByThreadId_Raw = Functions[21];
     g_KeQueryInterruptTime_Raw = Functions[22];
+#else
+    g_KeEnterCriticalRegion_Raw = Functions[17];
+    g_KeLeaveCriticalRegion_Raw = Functions[18];
+    g_KeQueryInterruptTime_Raw = Functions[19];
+#endif
 
     for (uint32_t i = 0; i < ImportCount; ++i)
     {
@@ -2340,13 +2355,14 @@ extern "C" void PostboxDrainThreadApcs(void)
     PostboxDelayExecutionThread(0, 1, &zero);
 }
 
-// Preserved APC-stackwalk thread-loop wait. The zero-thread path does not call
-// it; the fallback loop still does.
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
+// Test-only APC-stackwalk thread-loop wait. Absent from the stealth image.
 extern "C" int32_t PostboxSpoofedThreadWait(int64_t* Interval)
 {
     if (!Interval) return -1;
     return PostboxDelayExecutionThread(0, 0, (_LARGE_INTEGER*) Interval);
 }
+#endif
 
 static uint32_t PostboxSetCoalescableTimer(PostboxTimer* Timer, _LARGE_INTEGER Due,
                                            uint32_t Period, uint32_t Tolerance, PostboxDpc* Dpc)
@@ -2467,6 +2483,8 @@ static void PostboxReleaseProcessExit(void* Process)
     ((FnPsReleaseProcessExitSynchronization) g_PsReleaseProcessExitSynchronization)(Process);
 }
 
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
+// Test-only legacy thread helpers. The stealth image compiles none of this.
 [[maybe_unused]] static int32_t PostboxCreateSystemThread(
     void** ThreadHandle, uint32_t DesiredAccess, void* ObjectAttributes,
     void* ProcessHandle, void* ClientId, void* StartRoutine, void* StartContext)
@@ -2506,6 +2524,7 @@ static void PostboxReleaseProcessExit(void* Process)
 #endif
     return ((FnZwClose) g_ZwClose)(Handle);
 }
+#endif
 
 static void PostboxInitializeTimer(PostboxTimer* Timer, int32_t Type)
 {
@@ -3989,12 +4008,16 @@ bool PostboxStart(const PostboxConfig* Config)
         g_PsAcquireProcessExitSynchronization_Raw;
     PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization =
         g_PsReleaseProcessExitSynchronization_Raw;
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
     PostboxStatePtr->Imports.PsCreateSystemThread = g_PsCreateSystemThread_Raw;
     PostboxStatePtr->Imports.ZwClose = g_ZwClose_Raw;
+#endif
     PostboxStatePtr->Imports.KeEnterCriticalRegion = g_KeEnterCriticalRegion_Raw;
     PostboxStatePtr->Imports.KeLeaveCriticalRegion = g_KeLeaveCriticalRegion_Raw;
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
     PostboxStatePtr->Imports.PsLookupThreadByThreadId =
         g_PsLookupThreadByThreadId_Raw;
+#endif
     PostboxStatePtr->Imports.KeQueryInterruptTime = g_KeQueryInterruptTime_Raw;
 
     g_KeInitializeTimerEx_Raw = 0;
@@ -4013,11 +4036,15 @@ bool PostboxStart(const PostboxConfig* Config)
     g_PsGetCurrentProcess_Raw = 0;
     g_PsAcquireProcessExitSynchronization_Raw = 0;
     g_PsReleaseProcessExitSynchronization_Raw = 0;
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsCreateSystemThread_Raw = 0;
     g_ZwClose_Raw = 0;
+#endif
     g_KeEnterCriticalRegion_Raw = 0;
     g_KeLeaveCriticalRegion_Raw = 0;
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsLookupThreadByThreadId_Raw = 0;
+#endif
     g_KeQueryInterruptTime_Raw = 0;
 
     // Acquire the client reference and verify its create time once, not per poll.
@@ -4633,14 +4660,18 @@ bool VerifyPostboxResolveNames()
         {"PsGetCurrentProcess", I.PsGetCurrentProcess},
         {"PsAcquireProcessExitSynchronization", I.PsAcquireProcessExitSynchronization},
         {"PsReleaseProcessExitSynchronization", I.PsReleaseProcessExitSynchronization},
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
         {"PsCreateSystemThread", I.PsCreateSystemThread},
         {"ZwClose", I.ZwClose},
+#endif
         {"MmAllocateIndependentPages", I.MmAllocateIndependentPages},
         {"MmSetPageProtection", I.MmSetPageProtection},
         {"MmFreeIndependentPages", I.MmFreeIndependentPages},
         {"KeEnterCriticalRegion", I.KeEnterCriticalRegion},
         {"KeLeaveCriticalRegion", I.KeLeaveCriticalRegion},
+#ifdef POSTBOX_KEEP_THREAD_SPOOF
         {"PsLookupThreadByThreadId", I.PsLookupThreadByThreadId},
+#endif
         {"KeQueryInterruptTimePrecise", I.KeQueryInterruptTime},
     };
     for (const auto& S : Slots)
