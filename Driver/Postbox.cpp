@@ -495,7 +495,7 @@ static int32_t PostboxDelayExecutionThread(uint8_t WaitMode, int32_t Alertable,
 constexpr uint32_t StageBytes = PostboxDataMax;
 constexpr uint32_t StageAllocBytes = (StageBytes + 0xFFFu) & ~0xFFFu;
 static uint32_t PostboxPeriodMs = 4;
-static uint32_t PostboxIdleTicks = 0;
+static uint32_t PostboxIdleMs = 0;
 static uint32_t PostboxDeadTicks = 0;
 
 #ifdef POSTBOX_ONESHOT_TIMER
@@ -2933,12 +2933,12 @@ static bool PostboxArm(uint32_t PeriodMs, uint32_t ToleranceMs, bool FromDpc = f
 static void PostboxIdleTick()
 {
 #ifdef NMI_SANITIZE
-    // The NMI monitor now runs on this worker. Do not back the timer off to
-    // the 1 s idle bucket while the sanitizer is active; the monitor needs the 4 ms cadence
-    // to keep its callback at the head of the detector's per-IOCTL registration.
+    // The NMI monitor runs on this worker. The 4 ms cadence is only needed while
+    // the sanitizer is active, to keep its callback at the head of the detector's
+    // per-IOCTL registration. Otherwise stay on the 64 ms active bucket.
     if (PostboxStatePtr && PostboxStatePtr->NmiSanitize.Active)
     {
-        PostboxIdleTicks = 0;
+        PostboxIdleMs = 0;
         if (PostboxPeriodMs != 4)
         {
             PostboxPeriodMs = 4;
@@ -2947,10 +2947,12 @@ static void PostboxIdleTick()
         return;
     }
 #endif
-    // One second at 4 ms, then 1 s polls. This cuts the idle CSwitch/mailbox
-    // cadence from 4/s to 1/s; a stop or request still lands within the 1 s
-    // poll and the client's stop timeout is 3 s.
-    if (PostboxPeriodMs == 4 && ++PostboxIdleTicks >= 250)
+    // One second of polls, then 1 s idle. This works from either the 4 ms
+    // start window or the 64 ms active bucket; a stop or request still lands
+    // within the 1 s poll and the client's stop timeout is 3 s.
+    if (PostboxPeriodMs >= 1000) return;
+    PostboxIdleMs += PostboxPeriodMs;
+    if (PostboxIdleMs >= 1000)
     {
         PostboxPeriodMs = 1000;
         (void) PostboxArm(1000, 50);
@@ -3307,7 +3309,9 @@ static void PostboxDpcRoutine(void*, void*, void*, void*)
     // was checked. FromDpc keeps the timer set direct at DISPATCH.
     if (__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&PostboxTimerGen, __ATOMIC_SEQ_CST) == EntryGen)
-        (void) PostboxArm(PostboxPeriodMs, PostboxPeriodMs <= 8u ? 1u : 50u, true);
+        (void) PostboxArm(PostboxPeriodMs,
+                          PostboxPeriodMs <= 8u ? 1u :
+                          (PostboxPeriodMs <= 100u ? 10u : 50u), true);
     __atomic_sub_fetch(&PostboxDpcRefs, 1, __ATOMIC_ACQ_REL);
 #endif
 }
@@ -3640,11 +3644,18 @@ static void PostboxPollAttached(void* MailboxProcess)
     PostboxStatePtr->LastSeq = Seq;
     PostboxStatePtr->LastNonce = Nonce;
     PostboxDeadReset();
-    PostboxIdleTicks = 0;
-    if (PostboxPeriodMs != 4)
+    PostboxIdleMs = 0;
+    // Keep the 4 ms cadence only while the NMI sanitizer needs it. A normal
+    // request/response channel is responsive enough at 64 ms and does 16x fewer
+    // worker/DPC context switches during an active hold.
+    uint32_t ActiveMs = 64;
+#ifdef NMI_SANITIZE
+    if (PostboxStatePtr->NmiSanitize.Active) ActiveMs = 4;
+#endif
+    if (PostboxPeriodMs != ActiveMs)
     {
-        PostboxPeriodMs = 4;
-        (void) PostboxArm(4, 1);
+        PostboxPeriodMs = ActiveMs;
+        (void) PostboxArm(ActiveMs, ActiveMs <= 8u ? 1u : 10u);
     }
 
     int32_t Status = 0;
@@ -4315,7 +4326,7 @@ bool PostboxStart(const PostboxConfig* Config)
 #endif
 
     PostboxPeriodMs = 4;
-    PostboxIdleTicks = 0;
+    PostboxIdleMs = 0;
     PostboxDeadTicks = 0;
     __atomic_store_n(&PostboxRunning, 1, __ATOMIC_RELEASE);
     if (!PostboxArm(4, 1))
