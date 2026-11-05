@@ -2907,7 +2907,7 @@ static bool PostboxArm(uint32_t PeriodMs, uint32_t ToleranceMs, bool FromDpc = f
     if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE)) return false;
     _LARGE_INTEGER Due{};
 #ifdef POSTBOX_ONESHOT_TIMER
-    // Jitter scales with the bucket, so neither 4 ms nor 250 ms shows up as a repeating
+    // Jitter scales with the bucket, so neither 4 ms nor 1 s shows up as a repeating
     // due time in the timer table; only the due time moves, the period argument stays 0.
     const uint32_t Jitter = (uint32_t) __rdtsc() & (PeriodMs <= 8u ? 0x3u : 0xFu);
     Due.QuadPart = -((int64_t) (PeriodMs + Jitter) * 10000);
@@ -2934,7 +2934,7 @@ static void PostboxIdleTick()
 {
 #ifdef NMI_SANITIZE
     // The NMI monitor now runs on this worker. Do not back the timer off to
-    // 250 ms while the sanitizer is active; the monitor needs the 4 ms cadence
+    // the 1 s idle bucket while the sanitizer is active; the monitor needs the 4 ms cadence
     // to keep its callback at the head of the detector's per-IOCTL registration.
     if (PostboxStatePtr && PostboxStatePtr->NmiSanitize.Active)
     {
@@ -2947,10 +2947,13 @@ static void PostboxIdleTick()
         return;
     }
 #endif
-    if (PostboxPeriodMs == 4 && ++PostboxIdleTicks >= 500)
+    // One second at 4 ms, then 1 s polls. This cuts the idle CSwitch/mailbox
+    // cadence from 4/s to 1/s; a stop or request still lands within the 1 s
+    // poll and the client's stop timeout is 3 s.
+    if (PostboxPeriodMs == 4 && ++PostboxIdleTicks >= 250)
     {
-        PostboxPeriodMs = 250;
-        (void) PostboxArm(250, 50);
+        PostboxPeriodMs = 1000;
+        (void) PostboxArm(1000, 50);
     }
 }
 
@@ -3248,7 +3251,7 @@ static void PostboxMaybeReleaseProcess()
 }
 
 // A dead client must not leave an armed timer forever. Failures are counted only after the
-// idle backoff has reached 250 ms, so 240 failures is about 60 s. A successful header read
+// idle backoff has reached 1 s, so 60 failures is about 60 s. A successful header read
 // or request resets the count; the watchdog then cancels the timer and wipes the config.
 static void PostboxDeadReset()
 {
@@ -3257,8 +3260,8 @@ static void PostboxDeadReset()
 
 static void PostboxDeadTick()
 {
-    if (PostboxPeriodMs != 250) return;
-    if (++PostboxDeadTicks < 240) return;
+    if (PostboxPeriodMs != 1000) return;
+    if (++PostboxDeadTicks < 60) return;
     PostboxCancel();
     PostboxFreeStage();
     PostboxFreeState();
