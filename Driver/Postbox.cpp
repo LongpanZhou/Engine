@@ -3217,10 +3217,10 @@ static bool PostboxStartReaper()
     return true;
 }
 
-// The client EPROCESS reference is acquired once at start, not per poll. The
-// poll acquires/releases the exit synchronization around each mailbox exchange.
-// Teardown sets a flag and waits for the last poll reference before it
-// dereferences the EPROCESS, so a stop cannot free it under an in-flight poll.
+// The client EPROCESS reference and exit synchronization are acquired once at
+// start and held for the channel lifetime. Teardown sets a flag and waits for
+// the last poll reference, releases the exit synchronization, then dereferences
+// the EPROCESS, so a stop cannot race a poll or the client's exit.
 static void PostboxReleaseProcess()
 {
     if (!PostboxStatePtr) return;
@@ -3235,8 +3235,12 @@ static void PostboxReleaseProcess()
     void* Process = Ctx ? Ctx->Process : PostboxStatePtr->Process;
     if (Ctx) Ctx->Process = nullptr;
     PostboxStatePtr->Process = nullptr;
-    if (Process && g_ObDereferenceObject)
-        PostboxDereferenceObject(Process);
+    if (Process)
+    {
+        PostboxReleaseProcessExit(Process);
+        if (g_ObDereferenceObject)
+            PostboxDereferenceObject(Process);
+    }
 }
 
 static void PostboxMaybeReleaseProcess()
@@ -3891,9 +3895,10 @@ static void PostboxPollAttachedSpoof(void* MailboxProcess)
     PostboxPollAttached(MailboxProcess);
 }
 
-// Poll entry: the worker holds the cached client EPROCESS and the process exit
-// synchronization; PostboxCopy uses MmCopyVirtualMemory with explicit processes,
-// so the poll does not attach or detach itself.
+// Poll entry: the worker uses the cached client EPROCESS; the process exit
+// synchronization is held for the whole channel lifetime. PostboxCopy uses
+// MmCopyVirtualMemory with explicit processes, so the poll does not attach or
+// detach itself.
 static void PostboxPoll()
 {
     if (__atomic_load_n(&PostboxPollTeardown, __ATOMIC_ACQUIRE)) return;
@@ -3934,22 +3939,10 @@ static void PostboxPoll()
         return;
     }
 
-    // No explicit attach: PostboxCopy uses MmCopyVirtualMemory with explicit
-    // processes. Keep the process exit synchronization, though: MmCopyVirtualMemory
-    // does not acquire it, and the cached EPROCESS reference alone does not stop
-    // the address space from being torn down mid-copy.
-    const int32_t ExitStatus =
-        PostboxAcquireProcessExit(Process);
-    if (ExitStatus < 0)
-    {
-        PostboxDeadTick();
-        PostboxIdleTick();
-        __atomic_sub_fetch(&PostboxPollRefs, 1, __ATOMIC_ACQ_REL);
-        PostboxMaybeReleaseProcess();
-        return;
-    }
+    // The exit synchronization is held from PostboxStart for the channel
+    // lifetime, so the poll uses the cached EPROCESS directly. MmCopyVirtualMemory
+    // still attaches internally per copy; that attach remains a per-copy cost.
     PostboxPollAttachedSpoof(Process);
-    PostboxReleaseProcessExit(Process);
     __atomic_sub_fetch(&PostboxPollRefs, 1, __ATOMIC_ACQ_REL);
     PostboxMaybeReleaseProcess();
 }
@@ -4147,6 +4140,16 @@ bool PostboxStart(const PostboxConfig* Config)
         return false;
     }
     if ((uint64_t) PostboxProcessCreateTime(Process) != CreateTime)
+    {
+        PostboxDereferenceObject(Process);
+        PostboxFreeStatePage();
+        return false;
+    }
+    // Hold the process exit synchronization for the whole channel lifetime. The
+    // poll no longer acquires/releases it per mailbox exchange; this keeps the
+    // address space stable against client exit without a per-poll race. It is
+    // released in PostboxReleaseProcess before the EPROCESS dereference.
+    if (PostboxAcquireProcessExit(Process) < 0)
     {
         PostboxDereferenceObject(Process);
         PostboxFreeStatePage();
