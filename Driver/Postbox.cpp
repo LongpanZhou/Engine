@@ -4229,6 +4229,13 @@ bool PostboxStart(const PostboxConfig* Config)
         PostboxFreeStatePage();
         return false;
     }
+#ifndef NMI_PROBE
+    // Gadget discovery is complete. These two nt pointers are not used after
+    // install when the mapped callback path is disabled; drop them from the
+    // resident state page.
+    PostboxStatePtr->NmiSanitize.NtBase = 0;
+    PostboxStatePtr->NmiSanitize.NtSize = 0;
+#endif
 #endif
 
     PostboxPeriodMs = 4;
