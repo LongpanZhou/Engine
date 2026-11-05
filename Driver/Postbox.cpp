@@ -4281,12 +4281,11 @@ bool PostboxStart(const PostboxConfig* Config)
     }
 #ifndef NMI_PROBE
     // Gadget discovery and the process/module layout checks are complete.
-    // These nt data-export pointers are not used after start when the mapped
-    // callback path is disabled; drop them from the resident state page.
+    // ImportBase is now the single nt-base anchor; the cache copy is not needed
+    // after start when the mapped callback path is disabled.
     PostboxStatePtr->NmiSanitize.NtBase = 0;
     PostboxStatePtr->NmiSanitize.NtSize = 0;
-    PostboxStatePtr->Caches.PsInitialSystemProcess = 0;
-    PostboxStatePtr->Caches.PsLoadedModuleList = 0;
+    PostboxWipe(&PostboxStatePtr->Caches, sizeof(PostboxStatePtr->Caches));
 #endif
 #endif
 
