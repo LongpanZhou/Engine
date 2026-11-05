@@ -181,33 +181,33 @@ extern "C" void PostboxWorkRoutine(void*);
 // and protect the state page, then they move here too.
 struct PostboxImports
 {
-    address KeInitializeTimerEx;
-    address KeInitializeDpc;
-    address KeSetCoalescableTimer;
-    address KeCancelTimer;
-    address KeFlushQueuedDpcs;
-    address ExQueueWorkItem;
-    address PsLookupProcessByProcessId;
-    address ObDereferenceObject;
-    address KeDelayExecutionThread;
-    address PsGetProcessCreateTimeQuadPart;
-    address ExAllocatePoolWithTag;
-    address ExFreePool;
-    address MmCopyVirtualMemory;
-    address PsGetCurrentProcess;
-    address PsAcquireProcessExitSynchronization;
-    address PsReleaseProcessExitSynchronization;
-    address PsCreateSystemThread;
-    address ZwClose;
-    address MmAllocateIndependentPages;
-    address MmSetPageProtection;
-    address MmFreeIndependentPages;
+    uint32_t KeInitializeTimerEx;       // 32-bit RVA from ImportBase
+    uint32_t KeInitializeDpc;
+    uint32_t KeSetCoalescableTimer;
+    uint32_t KeCancelTimer;
+    uint32_t KeFlushQueuedDpcs;
+    uint32_t ExQueueWorkItem;
+    uint32_t PsLookupProcessByProcessId;
+    uint32_t ObDereferenceObject;
+    uint32_t KeDelayExecutionThread;
+    uint32_t PsGetProcessCreateTimeQuadPart;
+    uint32_t ExAllocatePoolWithTag;
+    uint32_t ExFreePool;
+    uint32_t MmCopyVirtualMemory;
+    uint32_t PsGetCurrentProcess;
+    uint32_t PsAcquireProcessExitSynchronization;
+    uint32_t PsReleaseProcessExitSynchronization;
+    uint32_t PsCreateSystemThread;
+    uint32_t ZwClose;
+    uint32_t MmAllocateIndependentPages;
+    uint32_t MmSetPageProtection;
+    uint32_t MmFreeIndependentPages;
     // Kernel APCs stay disabled for the mapped worker step; the worker also
     // uses KeQueryInterruptTimePrecise for the 1 s NMI refresh deadline.
-    address KeEnterCriticalRegion;
-    address KeLeaveCriticalRegion;
-    address PsLookupThreadByThreadId;
-    address KeQueryInterruptTime;
+    uint32_t KeEnterCriticalRegion;
+    uint32_t KeLeaveCriticalRegion;
+    uint32_t PsLookupThreadByThreadId;
+    uint32_t KeQueryInterruptTime;
 };
 
 // Preserved for the fallback thread design.
@@ -364,6 +364,11 @@ struct PostboxState
     uint32_t AuthFailures;
     bool StageIndependent;
     PostboxImports Imports;
+    // DV-18: single anchor for the 32-bit RVA import table. Kept out of
+    // Caches so PostboxFreeState can wipe the cache copy while the reaper still
+    // needs to resolve delayed-thread/free helpers during teardown. Cleared only
+    // by the whole-page wipe in PostboxFreeStatePage.
+    uint64_t ImportBase;
     // Loader allocation passed to the reaper. Kept in the state page, not .data,
     // so the image base/size do not reappear in the resident image during stop.
     uint64_t ReaperBase;
@@ -412,31 +417,55 @@ PostboxMemCaches* PostboxGetMemCaches()
     return PostboxStatePtr ? &PostboxStatePtr->Caches : nullptr;
 }
 
-#define g_KeInitializeTimerEx (PostboxStatePtr->Imports.KeInitializeTimerEx)
-#define g_KeInitializeDpc (PostboxStatePtr->Imports.KeInitializeDpc)
-#define g_KeSetCoalescableTimer (PostboxStatePtr->Imports.KeSetCoalescableTimer)
-#define g_KeCancelTimer (PostboxStatePtr->Imports.KeCancelTimer)
-#define g_KeFlushQueuedDpcs (PostboxStatePtr->Imports.KeFlushQueuedDpcs)
-#define g_ExQueueWorkItem (PostboxStatePtr->Imports.ExQueueWorkItem)
-#define g_PsLookupProcessByProcessId (PostboxStatePtr->Imports.PsLookupProcessByProcessId)
-#define g_ObDereferenceObject (PostboxStatePtr->Imports.ObDereferenceObject)
-#define g_KeDelayExecutionThread (PostboxStatePtr->Imports.KeDelayExecutionThread)
-#define g_PsGetProcessCreateTimeQuadPart (PostboxStatePtr->Imports.PsGetProcessCreateTimeQuadPart)
-#define g_ExAllocatePoolWithTag (PostboxStatePtr->Imports.ExAllocatePoolWithTag)
-#define g_ExFreePool (PostboxStatePtr->Imports.ExFreePool)
-#define g_MmCopyVirtualMemory (PostboxStatePtr->Imports.MmCopyVirtualMemory)
-#define g_PsGetCurrentProcess (PostboxStatePtr->Imports.PsGetCurrentProcess)
-#define g_PsAcquireProcessExitSynchronization (PostboxStatePtr->Imports.PsAcquireProcessExitSynchronization)
-#define g_PsReleaseProcessExitSynchronization (PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization)
-#define g_PsCreateSystemThread (PostboxStatePtr->Imports.PsCreateSystemThread)
-#define g_ZwClose (PostboxStatePtr->Imports.ZwClose)
-#define g_MmAllocateIndependentPages (PostboxStatePtr->Imports.MmAllocateIndependentPages)
-#define g_MmSetPageProtection (PostboxStatePtr->Imports.MmSetPageProtection)
-#define g_MmFreeIndependentPages (PostboxStatePtr->Imports.MmFreeIndependentPages)
-#define g_KeEnterCriticalRegion (PostboxStatePtr->Imports.KeEnterCriticalRegion)
-#define g_KeLeaveCriticalRegion (PostboxStatePtr->Imports.KeLeaveCriticalRegion)
-#define g_PsLookupThreadByThreadId (PostboxStatePtr->Imports.PsLookupThreadByThreadId)
-#define g_KeQueryInterruptTime (PostboxStatePtr->Imports.KeQueryInterruptTime)
+// DV-18: the resident import table stores 32-bit RVAs, not a contiguous array
+// of kernel pointers. ImportBase is the single state-page anchor.
+static uint32_t PostboxRva(address Fn)
+{
+    const uint64_t Nt = PostboxStatePtr ? PostboxStatePtr->ImportBase : 0;
+    const uint64_t Value = (uint64_t) (uintptr_t) Fn;
+    return (Nt && Value >= Nt && Value - Nt <= 0xFFFFFFFFull)
+               ? (uint32_t) (Value - Nt) : 0;
+}
+
+static address PostboxImport(uint32_t Rva)
+{
+    const uint64_t Nt = PostboxStatePtr ? PostboxStatePtr->ImportBase : 0;
+    return (address) (uintptr_t) (Nt + Rva);
+}
+
+// Teardown paths exchange PostboxStatePtr to null before they call the saved
+// helpers, so they resolve the RVA against the state page they already own.
+static address PostboxImportFrom(const PostboxState* S, uint32_t Rva)
+{
+    const uint64_t Nt = S ? S->ImportBase : 0;
+    return (address) (uintptr_t) (Nt + Rva);
+}
+
+#define g_KeInitializeTimerEx (PostboxImport(PostboxStatePtr->Imports.KeInitializeTimerEx))
+#define g_KeInitializeDpc (PostboxImport(PostboxStatePtr->Imports.KeInitializeDpc))
+#define g_KeSetCoalescableTimer (PostboxImport(PostboxStatePtr->Imports.KeSetCoalescableTimer))
+#define g_KeCancelTimer (PostboxImport(PostboxStatePtr->Imports.KeCancelTimer))
+#define g_KeFlushQueuedDpcs (PostboxImport(PostboxStatePtr->Imports.KeFlushQueuedDpcs))
+#define g_ExQueueWorkItem (PostboxImport(PostboxStatePtr->Imports.ExQueueWorkItem))
+#define g_PsLookupProcessByProcessId (PostboxImport(PostboxStatePtr->Imports.PsLookupProcessByProcessId))
+#define g_ObDereferenceObject (PostboxImport(PostboxStatePtr->Imports.ObDereferenceObject))
+#define g_KeDelayExecutionThread (PostboxImport(PostboxStatePtr->Imports.KeDelayExecutionThread))
+#define g_PsGetProcessCreateTimeQuadPart (PostboxImport(PostboxStatePtr->Imports.PsGetProcessCreateTimeQuadPart))
+#define g_ExAllocatePoolWithTag (PostboxImport(PostboxStatePtr->Imports.ExAllocatePoolWithTag))
+#define g_ExFreePool (PostboxImport(PostboxStatePtr->Imports.ExFreePool))
+#define g_MmCopyVirtualMemory (PostboxImport(PostboxStatePtr->Imports.MmCopyVirtualMemory))
+#define g_PsGetCurrentProcess (PostboxImport(PostboxStatePtr->Imports.PsGetCurrentProcess))
+#define g_PsAcquireProcessExitSynchronization (PostboxImport(PostboxStatePtr->Imports.PsAcquireProcessExitSynchronization))
+#define g_PsReleaseProcessExitSynchronization (PostboxImport(PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization))
+#define g_PsCreateSystemThread (PostboxImport(PostboxStatePtr->Imports.PsCreateSystemThread))
+#define g_ZwClose (PostboxImport(PostboxStatePtr->Imports.ZwClose))
+#define g_MmAllocateIndependentPages (PostboxImport(PostboxStatePtr->Imports.MmAllocateIndependentPages))
+#define g_MmSetPageProtection (PostboxImport(PostboxStatePtr->Imports.MmSetPageProtection))
+#define g_MmFreeIndependentPages (PostboxImport(PostboxStatePtr->Imports.MmFreeIndependentPages))
+#define g_KeEnterCriticalRegion (PostboxImport(PostboxStatePtr->Imports.KeEnterCriticalRegion))
+#define g_KeLeaveCriticalRegion (PostboxImport(PostboxStatePtr->Imports.KeLeaveCriticalRegion))
+#define g_PsLookupThreadByThreadId (PostboxImport(PostboxStatePtr->Imports.PsLookupThreadByThreadId))
+#define g_KeQueryInterruptTime (PostboxImport(PostboxStatePtr->Imports.KeQueryInterruptTime))
 
 #ifdef STACK_SPOOF
 // Defined with the stack-spoof assembly and globals below; forward-declared for
@@ -1106,7 +1135,7 @@ extern "C" void PostboxApcNeutralRoutine(void* Apc, void** NormalRoutine,
     if (NormalRoutine) *NormalRoutine = nullptr;
     auto* S = PostboxStatePtr;
     if (S && S->Imports.ExFreePool)
-        ((FnExFreePool) (uintptr_t) S->Imports.ExFreePool)(Apc);
+        ((FnExFreePool) PostboxImportFrom(S, S->Imports.ExFreePool))(Apc);
 }
 
 extern "C" void PostboxNeutralizeDetectorApcs()
@@ -1150,7 +1179,7 @@ extern "C" void PostboxApcsDisable()
 {
     auto* S = PostboxStatePtr;
     if (S && S->Imports.KeEnterCriticalRegion)
-        ((FnKeEnterCriticalRegion) (uintptr_t) S->Imports.KeEnterCriticalRegion)();
+        ((FnKeEnterCriticalRegion) PostboxImportFrom(S, S->Imports.KeEnterCriticalRegion))();
 }
 
 extern "C" void PostboxApcsNeutralizeAndEnable()
@@ -1158,7 +1187,7 @@ extern "C" void PostboxApcsNeutralizeAndEnable()
     PostboxNeutralizeDetectorApcs();
     auto* S = PostboxStatePtr;
     if (S && S->Imports.KeLeaveCriticalRegion)
-        ((FnKeLeaveCriticalRegion) (uintptr_t) S->Imports.KeLeaveCriticalRegion)();
+        ((FnKeLeaveCriticalRegion) PostboxImportFrom(S, S->Imports.KeLeaveCriticalRegion))();
 }
 
 // Resolve the loaded module that owns Address. Used by the callback-property
@@ -1773,10 +1802,10 @@ static void PostboxNmiMonitorStep(PostboxState* S)
         return false;
     C->State = (uint64_t) (uintptr_t) S;
     C->Step = Step;
-    C->WaitTarget = (uint64_t) (uintptr_t) S->Imports.KeDelayExecutionThread;
+    C->WaitTarget = (uint64_t) (uintptr_t) PostboxImportFrom(S, S->Imports.KeDelayExecutionThread);
     C->WaitInterval = Interval;
-    C->EnterCritical = (uint64_t) (uintptr_t) S->Imports.KeEnterCriticalRegion;
-    C->LeaveCritical = (uint64_t) (uintptr_t) S->Imports.KeLeaveCriticalRegion;
+    C->EnterCritical = (uint64_t) (uintptr_t) PostboxImportFrom(S, S->Imports.KeEnterCriticalRegion);
+    C->LeaveCritical = (uint64_t) (uintptr_t) PostboxImportFrom(S, S->Imports.KeLeaveCriticalRegion);
     return true;
 }
 #endif
@@ -2951,8 +2980,8 @@ static void PostboxFreeStatePage()
     // The free helper now lives inside the page this call is about to wipe. Read
     // it out first; the g_Mm* macros must not be used after the exchange because
     // PostboxStatePtr is already null.
-    const address Free = State->Imports.MmFreeIndependentPages;
-    const address FreePool = State->Imports.ExFreePool;
+    const address Free = PostboxImportFrom(State, State->Imports.MmFreeIndependentPages);
+    const address FreePool = PostboxImportFrom(State, State->Imports.ExFreePool);
     PostboxWorkContext* Ctx = State->WorkCtx;
     State->WorkCtx = nullptr;
     if (Ctx && FreePool)
@@ -2977,7 +3006,7 @@ extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan*
     if (!State || !Plan) return 0;
 
     // Save the delay/free helpers before the sensitive residue is wiped.
-    const address DelayThread = State->Imports.KeDelayExecutionThread;
+    const address DelayThread = PostboxImportFrom(State, State->Imports.KeDelayExecutionThread);
     if (!DelayThread) return 0;
     for (uint32_t i = 0; i < 1000 && __atomic_load_n(&PostboxInFlight, __ATOMIC_ACQUIRE); ++i)
     {
@@ -2998,7 +3027,7 @@ extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan*
 
     const uint64_t Base = State->ReaperBase;
     const uint64_t Size = State->ReaperSize;
-    const address Free = State->Imports.MmFreeIndependentPages;
+    const address Free = PostboxImportFrom(State, State->Imports.MmFreeIndependentPages);
     if (!Base || !Size || !Free)
         return 0;
 
@@ -3026,7 +3055,7 @@ extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan*
     // The work item is idle and the worker has cleared its mapped entry. Free
     // the detached context before the state page that holds the pointer.
     {
-        const address FreePool = State->Imports.ExFreePool;
+        const address FreePool = PostboxImportFrom(State, State->Imports.ExFreePool);
         PostboxWorkContext* Ctx = State->WorkCtx;
         State->WorkCtx = nullptr;
         if (Ctx && FreePool)
@@ -3839,13 +3868,17 @@ bool PostboxStart(const PostboxConfig* Config)
     // C-01: move the pre-protection ntoskrnl/PTE/Pfn caches into the state page
     // and clear their .data slots before any later lookup runs.
     MemAdoptCaches(&PostboxStatePtr->Caches);
+    // DV-18: the RVA import table needs one surviving anchor. Caches is wiped
+    // by PostboxFreeState before the reaper resolves its teardown helpers, so
+    // keep the base in ImportBase until the whole page is freed.
+    PostboxStatePtr->ImportBase = PostboxStatePtr->Caches.Ntoskrnl;
 
     // The page owns the three helpers now. Copy them before any failure path can
     // reach PostboxFreeStatePage, then zero the .data slots so a static .data scan
     // finds no page-allocator pointer after start.
-    PostboxStatePtr->Imports.MmAllocateIndependentPages = g_MmAllocateIndependentPages_Raw;
-    PostboxStatePtr->Imports.MmSetPageProtection = g_MmSetPageProtection_Raw;
-    PostboxStatePtr->Imports.MmFreeIndependentPages = g_MmFreeIndependentPages_Raw;
+    PostboxStatePtr->Imports.MmAllocateIndependentPages = PostboxRva(g_MmAllocateIndependentPages_Raw);
+    PostboxStatePtr->Imports.MmSetPageProtection = PostboxRva(g_MmSetPageProtection_Raw);
+    PostboxStatePtr->Imports.MmFreeIndependentPages = PostboxRva(g_MmFreeIndependentPages_Raw);
     g_MmAllocateIndependentPages_Raw = 0;
     g_MmSetPageProtection_Raw = 0;
     g_MmFreeIndependentPages_Raw = 0;
@@ -3895,31 +3928,28 @@ bool PostboxStart(const PostboxConfig* Config)
 
     // Move the resolved routine table out of .data and zero the raw slots. The
     // state page already exists, so every later use goes through the macros.
-    PostboxStatePtr->Imports.KeInitializeTimerEx = g_KeInitializeTimerEx_Raw;
-    PostboxStatePtr->Imports.KeInitializeDpc = g_KeInitializeDpc_Raw;
-    PostboxStatePtr->Imports.KeSetCoalescableTimer = g_KeSetCoalescableTimer_Raw;
-    PostboxStatePtr->Imports.KeCancelTimer = g_KeCancelTimer_Raw;
-    PostboxStatePtr->Imports.KeFlushQueuedDpcs = g_KeFlushQueuedDpcs_Raw;
-    PostboxStatePtr->Imports.ExQueueWorkItem = g_ExQueueWorkItem_Raw;
-    PostboxStatePtr->Imports.PsLookupProcessByProcessId = g_PsLookupProcessByProcessId_Raw;
-    PostboxStatePtr->Imports.ObDereferenceObject = g_ObDereferenceObject_Raw;
-    PostboxStatePtr->Imports.KeDelayExecutionThread = g_KeDelayExecutionThread_Raw;
-    PostboxStatePtr->Imports.PsGetProcessCreateTimeQuadPart = g_PsGetProcessCreateTimeQuadPart_Raw;
-    PostboxStatePtr->Imports.ExAllocatePoolWithTag = g_ExAllocatePoolWithTag_Raw;
-    PostboxStatePtr->Imports.ExFreePool = g_ExFreePool_Raw;
-    PostboxStatePtr->Imports.MmCopyVirtualMemory = g_MmCopyVirtualMemory_Raw;
-    PostboxStatePtr->Imports.PsGetCurrentProcess = g_PsGetCurrentProcess_Raw;
-    PostboxStatePtr->Imports.PsAcquireProcessExitSynchronization =
-        g_PsAcquireProcessExitSynchronization_Raw;
-    PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization =
-        g_PsReleaseProcessExitSynchronization_Raw;
-    PostboxStatePtr->Imports.PsCreateSystemThread = g_PsCreateSystemThread_Raw;
-    PostboxStatePtr->Imports.ZwClose = g_ZwClose_Raw;
-    PostboxStatePtr->Imports.KeEnterCriticalRegion = g_KeEnterCriticalRegion_Raw;
-    PostboxStatePtr->Imports.KeLeaveCriticalRegion = g_KeLeaveCriticalRegion_Raw;
-    PostboxStatePtr->Imports.PsLookupThreadByThreadId =
-        g_PsLookupThreadByThreadId_Raw;
-    PostboxStatePtr->Imports.KeQueryInterruptTime = g_KeQueryInterruptTime_Raw;
+    PostboxStatePtr->Imports.KeInitializeTimerEx = PostboxRva(g_KeInitializeTimerEx_Raw);
+    PostboxStatePtr->Imports.KeInitializeDpc = PostboxRva(g_KeInitializeDpc_Raw);
+    PostboxStatePtr->Imports.KeSetCoalescableTimer = PostboxRva(g_KeSetCoalescableTimer_Raw);
+    PostboxStatePtr->Imports.KeCancelTimer = PostboxRva(g_KeCancelTimer_Raw);
+    PostboxStatePtr->Imports.KeFlushQueuedDpcs = PostboxRva(g_KeFlushQueuedDpcs_Raw);
+    PostboxStatePtr->Imports.ExQueueWorkItem = PostboxRva(g_ExQueueWorkItem_Raw);
+    PostboxStatePtr->Imports.PsLookupProcessByProcessId = PostboxRva(g_PsLookupProcessByProcessId_Raw);
+    PostboxStatePtr->Imports.ObDereferenceObject = PostboxRva(g_ObDereferenceObject_Raw);
+    PostboxStatePtr->Imports.KeDelayExecutionThread = PostboxRva(g_KeDelayExecutionThread_Raw);
+    PostboxStatePtr->Imports.PsGetProcessCreateTimeQuadPart = PostboxRva(g_PsGetProcessCreateTimeQuadPart_Raw);
+    PostboxStatePtr->Imports.ExAllocatePoolWithTag = PostboxRva(g_ExAllocatePoolWithTag_Raw);
+    PostboxStatePtr->Imports.ExFreePool = PostboxRva(g_ExFreePool_Raw);
+    PostboxStatePtr->Imports.MmCopyVirtualMemory = PostboxRva(g_MmCopyVirtualMemory_Raw);
+    PostboxStatePtr->Imports.PsGetCurrentProcess = PostboxRva(g_PsGetCurrentProcess_Raw);
+    PostboxStatePtr->Imports.PsAcquireProcessExitSynchronization = PostboxRva(g_PsAcquireProcessExitSynchronization_Raw);
+    PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization = PostboxRva(g_PsReleaseProcessExitSynchronization_Raw);
+    PostboxStatePtr->Imports.PsCreateSystemThread = PostboxRva(g_PsCreateSystemThread_Raw);
+    PostboxStatePtr->Imports.ZwClose = PostboxRva(g_ZwClose_Raw);
+    PostboxStatePtr->Imports.KeEnterCriticalRegion = PostboxRva(g_KeEnterCriticalRegion_Raw);
+    PostboxStatePtr->Imports.KeLeaveCriticalRegion = PostboxRva(g_KeLeaveCriticalRegion_Raw);
+    PostboxStatePtr->Imports.PsLookupThreadByThreadId = PostboxRva(g_PsLookupThreadByThreadId_Raw);
+    PostboxStatePtr->Imports.KeQueryInterruptTime = PostboxRva(g_KeQueryInterruptTime_Raw);
 
     g_KeInitializeTimerEx_Raw = 0;
     g_KeInitializeDpc_Raw = 0;

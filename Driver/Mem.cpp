@@ -690,6 +690,10 @@ void MemAdoptCaches(PostboxMemCaches* Dst)
     __atomic_store_n(&CachedPfnPteAddressBase, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&CachedPsInitialSystemProcess, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&CachedPsLoadedModuleList, 0, __ATOMIC_SEQ_CST);
+    // DV-18: the bootstrap nt base and the lazily cached System CR3 must not
+    // remain as static anchors after their state-page copies are live.
+    __atomic_store_n(&PreStartNtoskrnl, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&SystemCr3Value, 0, __ATOMIC_SEQ_CST);
 }
 
 // PA -> VA through the self-map: read PfnDatabase[PA >> 12].PteAddress, then the PTE's index in the
