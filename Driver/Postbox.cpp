@@ -4230,11 +4230,13 @@ bool PostboxStart(const PostboxConfig* Config)
         return false;
     }
 #ifndef NMI_PROBE
-    // Gadget discovery is complete. These two nt pointers are not used after
-    // install when the mapped callback path is disabled; drop them from the
-    // resident state page.
+    // Gadget discovery and the process/module layout checks are complete.
+    // These nt data-export pointers are not used after start when the mapped
+    // callback path is disabled; drop them from the resident state page.
     PostboxStatePtr->NmiSanitize.NtBase = 0;
     PostboxStatePtr->NmiSanitize.NtSize = 0;
+    PostboxStatePtr->Caches.PsInitialSystemProcess = 0;
+    PostboxStatePtr->Caches.PsLoadedModuleList = 0;
 #endif
 #endif
 
