@@ -85,6 +85,13 @@ using FnKeStackAttachProcess = void (*)(void*, void*);      // PEPROCESS, PKAPC_
 using FnKeUnstackDetachProcess = void (*)(void*);           // PKAPC_STATE
 using FnPsAcquireProcessExitSynchronization = int32_t (*)(void*);
 using FnPsReleaseProcessExitSynchronization = void (*)(void*);
+using FnKeStackAttachProcess = void (*)(void*, void*);
+using FnKeUnstackDetachProcess = void (*)(void*);
+
+// KAPC_STATE is 0x40 bytes on x64; KeStackAttachProcess writes it and
+// KeUnstackDetachProcess reads it back. Keep it 8-aligned on the worker stack.
+struct PostboxApcState { uint64_t Opaque[8]; };
+static_assert(sizeof(PostboxApcState) == 0x40, "KAPC_STATE size changed");
 using FnPsGetProcessCreateTimeQuadPart = int64_t (*)(void*);
 using FnPsGetCurrentProcess = void* (*)();
 using FnExAllocatePoolWithTag = void* (*)(uint32_t, size_t, uint32_t);
@@ -133,6 +140,8 @@ static address g_KeStackAttachProcess = 0;
 static address g_KeUnstackDetachProcess = 0;
 static address g_PsAcquireProcessExitSynchronization_Raw = 0;
 static address g_PsReleaseProcessExitSynchronization_Raw = 0;
+static address g_KeStackAttachProcess_Raw = 0;
+static address g_KeUnstackDetachProcess_Raw = 0;
 static address g_PsGetProcessCreateTimeQuadPart_Raw = 0;
 static address g_PsGetCurrentProcess_Raw = 0;
 static address g_ExAllocatePoolWithTag_Raw = 0;
@@ -221,6 +230,8 @@ struct PostboxImports
     uint32_t KeLeaveCriticalRegion;
     uint32_t PsLookupThreadByThreadId;
     uint32_t KeQueryInterruptTime;
+    uint32_t KeStackAttachProcess;
+    uint32_t KeUnstackDetachProcess;
 };
 
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
@@ -378,7 +389,7 @@ struct PostboxState
     // state-page offsets, including E3 at 0x308.
     uint32_t ImportsPad0;
     uint64_t ImportBase;
-    uint8_t ImportsPad1[0x58];
+    uint8_t ImportsPad1[0x50];   // keeps E3 at 0x308 after the two new RVAs
     // Loader allocation passed to the reaper. Kept in the state page, not .data,
     // so the image base/size do not reappear in the resident image during stop.
     uint64_t ReaperBase;
@@ -466,6 +477,8 @@ static address PostboxImportFrom(const PostboxState* S, uint32_t Rva)
 #define g_PsGetCurrentProcess (PostboxImport(PostboxStatePtr->Imports.PsGetCurrentProcess))
 #define g_PsAcquireProcessExitSynchronization (PostboxImport(PostboxStatePtr->Imports.PsAcquireProcessExitSynchronization))
 #define g_PsReleaseProcessExitSynchronization (PostboxImport(PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization))
+#define g_KeStackAttachProcess (PostboxImport(PostboxStatePtr->Imports.KeStackAttachProcess))
+#define g_KeUnstackDetachProcess (PostboxImport(PostboxStatePtr->Imports.KeUnstackDetachProcess))
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
 #define g_PsCreateSystemThread (PostboxImport(PostboxStatePtr->Imports.PsCreateSystemThread))
 #define g_ZwClose (PostboxImport(PostboxStatePtr->Imports.ZwClose))
@@ -2222,9 +2235,9 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     // anti-static-scan, not secrecy: decoded into stack buffers and wiped after the
     // resolve. The resolved pointers remain in .data.
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
-    constexpr uint32_t ImportCount = 23;
+    constexpr uint32_t ImportCount = 25;
 #else
-    constexpr uint32_t ImportCount = 20;
+    constexpr uint32_t ImportCount = 22;
 #endif
     // Non-const so the table can be wiped in place after the resolve. Keeping
     // it in .data avoids the read-only .rdata TLB problem that blocked the
@@ -2257,6 +2270,8 @@ static bool PostboxResolve(address* IpiGenericCallOut)
         EncodeName("PsLookupThreadByThreadId"),
 #endif
         EncodeName("KeQueryInterruptTimePrecise"),
+        EncodeName("KeStackAttachProcess"),
+        EncodeName("KeUnstackDetachProcess"),
     };
     static_assert(sizeof(EncodedNames) / sizeof(EncodedNames[0]) == ImportCount,
                   "import name table changed");
@@ -2314,6 +2329,8 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     g_KeLeaveCriticalRegion_Raw = Functions[18];
     g_KeQueryInterruptTime_Raw = Functions[19];
 #endif
+    g_KeStackAttachProcess_Raw = Functions[ImportCount - 2];
+    g_KeUnstackDetachProcess_Raw = Functions[ImportCount - 1];
 
     for (uint32_t i = 0; i < ImportCount; ++i)
     {
@@ -2599,6 +2616,30 @@ static void PostboxReleaseProcessExit(void* Process)
     }
 #endif
     ((FnPsReleaseProcessExitSynchronization) g_PsReleaseProcessExitSynchronization)(Process);
+}
+
+static void PostboxAttachProcess(void* Process, PostboxApcState* ApcState)
+{
+#ifdef STACK_SPOOF
+    if (g_PostboxApiShadow && g_KeStackAttachProcess)
+    {
+        PostboxSpoofInvoke<void>((uint64_t) g_KeStackAttachProcess, Process, ApcState);
+        return;
+    }
+#endif
+    ((FnKeStackAttachProcess) g_KeStackAttachProcess)(Process, ApcState);
+}
+
+static void PostboxDetachProcess(PostboxApcState* ApcState)
+{
+#ifdef STACK_SPOOF
+    if (g_PostboxApiShadow && g_KeUnstackDetachProcess)
+    {
+        PostboxSpoofInvoke<void>((uint64_t) g_KeUnstackDetachProcess, ApcState);
+        return;
+    }
+#endif
+    ((FnKeUnstackDetachProcess) g_KeUnstackDetachProcess)(ApcState);
 }
 
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
@@ -3939,10 +3980,13 @@ static void PostboxPoll()
         return;
     }
 
-    // The exit synchronization is held from PostboxStart for the channel
-    // lifetime, so the poll uses the cached EPROCESS directly. MmCopyVirtualMemory
-    // still attaches internally per copy; that attach remains a per-copy cost.
+    // One explicit attach per poll under the lifetime exit synchronization. The
+    // MmCopyVirtualMemory calls inside the poll see the client as current and
+    // skip their internal attach, so request paths do not attach once per copy.
+    PostboxApcState ApcState{};
+    PostboxAttachProcess(Process, &ApcState);
     PostboxPollAttachedSpoof(Process);
+    PostboxDetachProcess(&ApcState);
     __atomic_sub_fetch(&PostboxPollRefs, 1, __ATOMIC_ACQ_REL);
     PostboxMaybeReleaseProcess();
 }
@@ -4090,6 +4134,8 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxStatePtr->Imports.PsGetCurrentProcess = PostboxRva(g_PsGetCurrentProcess_Raw);
     PostboxStatePtr->Imports.PsAcquireProcessExitSynchronization = PostboxRva(g_PsAcquireProcessExitSynchronization_Raw);
     PostboxStatePtr->Imports.PsReleaseProcessExitSynchronization = PostboxRva(g_PsReleaseProcessExitSynchronization_Raw);
+    PostboxStatePtr->Imports.KeStackAttachProcess = PostboxRva(g_KeStackAttachProcess_Raw);
+    PostboxStatePtr->Imports.KeUnstackDetachProcess = PostboxRva(g_KeUnstackDetachProcess_Raw);
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     PostboxStatePtr->Imports.PsCreateSystemThread = PostboxRva(g_PsCreateSystemThread_Raw);
     PostboxStatePtr->Imports.ZwClose = PostboxRva(g_ZwClose_Raw);
@@ -4117,6 +4163,8 @@ bool PostboxStart(const PostboxConfig* Config)
     g_PsGetCurrentProcess_Raw = 0;
     g_PsAcquireProcessExitSynchronization_Raw = 0;
     g_PsReleaseProcessExitSynchronization_Raw = 0;
+    g_KeStackAttachProcess_Raw = 0;
+    g_KeUnstackDetachProcess_Raw = 0;
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsCreateSystemThread_Raw = 0;
     g_ZwClose_Raw = 0;
@@ -4810,6 +4858,8 @@ bool VerifyPostboxResolveNames()
         {"PsLookupThreadByThreadId", I.PsLookupThreadByThreadId},
 #endif
         {"KeQueryInterruptTimePrecise", I.KeQueryInterruptTime},
+        {"KeStackAttachProcess", I.KeStackAttachProcess},
+        {"KeUnstackDetachProcess", I.KeUnstackDetachProcess},
     };
     for (const auto& S : Slots)
     {
