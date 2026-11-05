@@ -94,7 +94,6 @@ using FnKeUnstackDetachProcess = void (*)(void*);
 using FnKeWaitForSingleObject = int32_t (*)(void*, int32_t, int32_t, uint8_t, void*);
 using FnObReferenceObjectByHandle = int32_t (*)(void*, uint32_t, void*, int32_t, void**, void*);
 using FnPsCreateSystemThreadEvent = int32_t (*)(void**, uint32_t, void*, void*, void*, void*, void*);
-using FnNtWaitForSingleObject = int32_t (*)(void*, uint8_t, void*);
 using FnZwCloseEvent = int32_t (*)(void*);
 
 // KAPC_STATE is 0x40 bytes on x64; KeStackAttachProcess writes it and
@@ -154,7 +153,6 @@ static address g_KeUnstackDetachProcess_Raw = 0;
 static address g_KeWaitForSingleObject_Raw = 0;
 static address g_ObReferenceObjectByHandle_Raw = 0;
 static address g_PsCreateSystemThreadEvent_Raw = 0;
-static address g_NtWaitForSingleObject_Raw = 0;
 static address g_ZwCloseEvent_Raw = 0;
 static address g_ExEventObjectType_Raw = 0;
 static address g_PsGetProcessCreateTimeQuadPart_Raw = 0;
@@ -251,7 +249,6 @@ struct PostboxImports
     uint32_t KeWaitForSingleObject;
     uint32_t ObReferenceObjectByHandle;
     uint32_t PsCreateSystemThreadEvent;
-    uint32_t NtWaitForSingleObject;
     uint32_t ZwCloseEvent;
     uint32_t ExEventObjectType;
 };
@@ -409,7 +406,7 @@ struct PostboxState
     // state-page offsets, including E3 at 0x308.
     uint32_t ImportsPad0;
     uint64_t ImportBase;
-    uint8_t ImportsPad1[0x38];   // keeps E3 at 0x308 after the event imports
+    uint8_t ImportsPad1[0x3C];   // keeps E3 at 0x308 after the event imports
     // Loader allocation passed to the reaper. Kept in the state page, not .data,
     // so the image base/size do not reappear in the resident image during stop.
     uint64_t ReaperBase;
@@ -520,7 +517,6 @@ static address PostboxImportFrom(const PostboxState* S, uint32_t Rva)
 #define g_KeWaitForSingleObject (PostboxImport(PostboxStatePtr->Imports.KeWaitForSingleObject))
 #define g_ObReferenceObjectByHandle (PostboxImport(PostboxStatePtr->Imports.ObReferenceObjectByHandle))
 #define g_PsCreateSystemThreadEvent (PostboxImport(PostboxStatePtr->Imports.PsCreateSystemThreadEvent))
-#define g_NtWaitForSingleObject (PostboxImport(PostboxStatePtr->Imports.NtWaitForSingleObject))
 #define g_ZwCloseEvent (PostboxImport(PostboxStatePtr->Imports.ZwCloseEvent))
 #define g_ExEventObjectType (PostboxImport(PostboxStatePtr->Imports.ExEventObjectType))
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
@@ -2279,9 +2275,9 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     // anti-static-scan, not secrecy: decoded into stack buffers and wiped after the
     // resolve. The resolved pointers remain in .data.
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
-    constexpr uint32_t ImportCount = 31;
+    constexpr uint32_t ImportCount = 30;
 #else
-    constexpr uint32_t ImportCount = 28;
+    constexpr uint32_t ImportCount = 27;
 #endif
     // Non-const so the table can be wiped in place after the resolve. Keeping
     // it in .data avoids the read-only .rdata TLB problem that blocked the
@@ -2319,7 +2315,6 @@ static bool PostboxResolve(address* IpiGenericCallOut)
         EncodeName("KeWaitForSingleObject"),
         EncodeName("ObReferenceObjectByHandle"),
         EncodeName("PsCreateSystemThread"),
-        EncodeName("NtWaitForSingleObject"),
         EncodeName("ZwClose"),
         EncodeName("ExEventObjectType"),
     };
@@ -2379,12 +2374,11 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     g_KeLeaveCriticalRegion_Raw = Functions[18];
     g_KeQueryInterruptTime_Raw = Functions[19];
 #endif
-    g_KeStackAttachProcess_Raw = Functions[ImportCount - 8];
-    g_KeUnstackDetachProcess_Raw = Functions[ImportCount - 7];
-    g_KeWaitForSingleObject_Raw = Functions[ImportCount - 6];
-    g_ObReferenceObjectByHandle_Raw = Functions[ImportCount - 5];
-    g_PsCreateSystemThreadEvent_Raw = Functions[ImportCount - 4];
-    g_NtWaitForSingleObject_Raw = Functions[ImportCount - 3];
+    g_KeStackAttachProcess_Raw = Functions[ImportCount - 7];
+    g_KeUnstackDetachProcess_Raw = Functions[ImportCount - 6];
+    g_KeWaitForSingleObject_Raw = Functions[ImportCount - 5];
+    g_ObReferenceObjectByHandle_Raw = Functions[ImportCount - 4];
+    g_PsCreateSystemThreadEvent_Raw = Functions[ImportCount - 3];
     g_ZwCloseEvent_Raw = Functions[ImportCount - 2];
     g_ExEventObjectType_Raw = Functions[ImportCount - 1];
 
@@ -4323,7 +4317,6 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxStatePtr->Imports.KeWaitForSingleObject = PostboxRva(g_KeWaitForSingleObject_Raw);
     PostboxStatePtr->Imports.ObReferenceObjectByHandle = PostboxRva(g_ObReferenceObjectByHandle_Raw);
     PostboxStatePtr->Imports.PsCreateSystemThreadEvent = PostboxRva(g_PsCreateSystemThreadEvent_Raw);
-    PostboxStatePtr->Imports.NtWaitForSingleObject = PostboxRva(g_NtWaitForSingleObject_Raw);
     PostboxStatePtr->Imports.ZwCloseEvent = PostboxRva(g_ZwCloseEvent_Raw);
     PostboxStatePtr->Imports.ExEventObjectType = PostboxRva(g_ExEventObjectType_Raw);
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
@@ -4358,7 +4351,6 @@ bool PostboxStart(const PostboxConfig* Config)
     g_KeWaitForSingleObject_Raw = 0;
     g_ObReferenceObjectByHandle_Raw = 0;
     g_PsCreateSystemThreadEvent_Raw = 0;
-    g_NtWaitForSingleObject_Raw = 0;
     g_ZwCloseEvent_Raw = 0;
     g_ExEventObjectType_Raw = 0;
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
@@ -5051,7 +5043,6 @@ bool VerifyPostboxResolveNames()
         {"KeWaitForSingleObject", I.KeWaitForSingleObject},
         {"ObReferenceObjectByHandle", I.ObReferenceObjectByHandle},
         {"PsCreateSystemThread", I.PsCreateSystemThreadEvent},
-        {"NtWaitForSingleObject", I.NtWaitForSingleObject},
         {"ZwClose", I.ZwCloseEvent},
         {"ExEventObjectType", I.ExEventObjectType},
     };
