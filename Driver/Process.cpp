@@ -133,11 +133,8 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
     print(INFO("Target EProcess Name: %ws"), ProcessName);
     print(INFO("Target PID: %p"), PID);
 
-    // Get system default EProcess n ListEntry from the loader-resolved data
-    // export; the product image has no PsInitialSystemProcess IAT slot.
-    const uint64_t PsInitial = MemPsInitialSystemProcess();
-    if (!PsInitial) return nullptr;
-    _EPROCESS *Process = *(_EPROCESS **) (uintptr_t) PsInitial;
+    // Get system default EProcess n ListEntry
+    _EPROCESS *Process = (_EPROCESS *) *__imp_PsInitialSystemProcess;
     _LIST_ENTRY *pHead = &(Process->ActiveProcessLinks);
     _LIST_ENTRY *pCurrent = pHead;
 
@@ -186,9 +183,7 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
 #ifndef POSTBOX_JOB_ONLY
 bool VerifyProcessLayout()
 {
-    const uint64_t PsInitial = MemPsInitialSystemProcess();
-    if (!PsInitial) return false;
-    const _EPROCESS* System = *(_EPROCESS **) (uintptr_t) PsInitial;
+    const _EPROCESS* System = (_EPROCESS*) *__imp_PsInitialSystemProcess;
     if (!System) return false;
     if (System->UniqueProcessId != (void*) 4) return false;
     if (System->Peb != nullptr) return false;

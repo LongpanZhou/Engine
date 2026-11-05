@@ -167,7 +167,6 @@ PostboxMmCopySpoof:
     movq %r11, %rsp
     jmp *g_PostboxMmCopyTarget(%rip)
 
-#ifdef POSTBOX_KEEP_THREAD_SPOOF
 # APC-stackwalk clean wait. The caller (PostboxThreadLoop) calls this with the
 # Windows x64 ABI: rcx = target (KeDelayExecutionThread), rdx = Alertable,
 # r8 = WaitMode, r9 = Interval. The target runs on a fake stack below the
@@ -281,7 +280,6 @@ PostboxThreadLoop:
     popq %r12
     popq %rbx
     ret
-#endif
 
 # Test-only probe target: records the return address it was entered with. When
 # called through the shadow thunk, this is the nt jump gadget.

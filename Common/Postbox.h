@@ -28,7 +28,7 @@ constexpr uint64_t POSTBOX_BUILD_HASH = 0x9061d574d28ac4b2ull;   // FNV-1a of Dr
 
 // DV-35/DV-37/DV-47: the mailbox is only the sealed control block.  The body
 // is transferred through a caller-owned buffer named by PostboxHeader.BufferVa.
-constexpr uint32_t PostboxDataMax = 0x3FC0;          // max body bytes per request (16 KiB - 0x40)
+constexpr uint32_t PostboxDataMax = 0xFFC0;          // max body bytes per request
 constexpr uint32_t PostboxDataAt = 0x48;             // control block size
 
 enum PostboxOp : uint32_t

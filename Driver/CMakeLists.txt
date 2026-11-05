@@ -55,33 +55,12 @@ option(T2_PROBE "Test-only CPU-1 stale-TLB probe around KeIpiGenericCall" OFF)
 option(E3_DPC_PROBE "Test-only DPC-based CPU-1 stale-TLB probe" OFF)
 option(NMI_PROBE "Test-only NMI callback RIP/RSP probe" OFF)
 option(STACK_PROBE "Test-only in-driver stack probe" OFF)
-# The zero-thread product path does not use the preserved APC-stackwalk
-# thread loop, its start-address spoof, or the thread create/close imports.
-# Keep them available for test builds, but never in the stealth image.
-option(POSTBOX_KEEP_THREAD_SPOOF "Test-only legacy thread-spoof code" OFF)
-# The product has no backed NMI callback routine. Registering the mapped
-# PostboxNmiSanitizeEntry would put an unbacked pointer in
-# nt!KiNmiCallbackListHead, so the sanitizer fails closed unless a test build
-# explicitly opts into the old mapped-callback path.
-option(POSTBOX_NMI_ALLOW_MAPPED_CALLBACK "Test-only mapped NMI callback" OFF)
-# The product refuses mid-function nt jmp-[rcx]/jmp-[rdx] gadgets: a strict
-# .pdata validator can flag them even though the opcode is in a module. The
-# test-only switch restores the old behaviour for lab runs on builds where no
-# function-entry thunk exists.
-option(POSTBOX_ALLOW_MID_FUNCTION_GADGETS "Test-only mid-function nt gadgets" OFF)
-# Product exact-entry event start. Uses nt!KiUmsRestoreUch as the
-# PsCreateSystemThread start routine, starts the event thread at driver start,
-# and drops the runtime work item/timer dispatch. OFF restores the old
-# timer/DPC/work-item fallback (the fd704aa behaviour).
-option(POSTBOX_EVENT_START "Exact-entry event thread start (product default)" ON)
 
 # The job-only image deliberately has no Postbox state page, NMI machinery, or
 # stack-spoof trampolines. Refuse probe/NMI combinations instead of compiling a
 # job-only image that silently depends on the persistent code.
 if(POSTBOX_JOB_ONLY)
-    foreach(_Probe POSTBOX_NMI T2_PROBE E3_DPC_PROBE NMI_PROBE STACK_PROBE
-                   POSTBOX_KEEP_THREAD_SPOOF POSTBOX_NMI_ALLOW_MAPPED_CALLBACK
-                   POSTBOX_ALLOW_MID_FUNCTION_GADGETS POSTBOX_EVENT_START)
+    foreach(_Probe POSTBOX_NMI T2_PROBE E3_DPC_PROBE NMI_PROBE STACK_PROBE)
         if(${_Probe})
             message(FATAL_ERROR "POSTBOX_JOB_ONLY cannot be combined with ${_Probe}")
         endif()
@@ -115,18 +94,6 @@ if(NMI_PROBE)
 endif()
 if(STACK_PROBE)
     list(APPEND VARIANT_DEFINES STACK_PROBE)
-endif()
-if(POSTBOX_KEEP_THREAD_SPOOF)
-    list(APPEND VARIANT_DEFINES POSTBOX_KEEP_THREAD_SPOOF)
-endif()
-if(POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
-    list(APPEND VARIANT_DEFINES POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
-endif()
-if(POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
-    list(APPEND VARIANT_DEFINES POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
-endif()
-if(POSTBOX_EVENT_START)
-    list(APPEND VARIANT_DEFINES POSTBOX_EVENT_START)
 endif()
 
 # The persistent build needs the reaper/NMI/stack-spoof assembly. The job-only

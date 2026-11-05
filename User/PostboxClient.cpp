@@ -57,8 +57,17 @@ static bool RandomBytes(void* Buffer, size_t Size)
 // ping's wait loop wipes the section even if the loader never arrives. The working
 // session keys are already derived, so the client keeps working if the loader was
 // fast.
+#ifdef POSTBOX_PRODUCT
+// DV-46: the product client is a windowless GUI binary. No console/diagnostic
+// strings are linked and no inherited std handle is written.
+#define PB_PRINTF(...) ((void) 0)
+#define PB_FLUSH() ((void) 0)
+#else
+#define PB_PRINTF(...) std::printf(__VA_ARGS__)
+#define PB_FLUSH() std::fflush(stdout)
+#endif
+
 static HANDLE g_HandoffSection = nullptr;
-static HANDLE g_Event = nullptr;
 static HANDLE g_LoaderProcess = nullptr;
 static void* g_HandoffView = nullptr;
 static ULONGLONG g_HandoffWipeAt = 0;
@@ -135,7 +144,7 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
 #endif
     if (Written < 0 || Written >= static_cast<int>(sizeof(CommandLine)))
     {
-        std::printf("postbox: loader command line is too long\n");
+        PB_PRINTF("postbox: loader command line is too long\n");
         return false;
     }
 
@@ -182,13 +191,13 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
     alignas(16) uint8_t AttrBuf[256] = {};
     if (AttrSize == 0 || AttrSize > sizeof(AttrBuf))
     {
-        std::printf("postbox: attribute-list sizing failed\n");
+        PB_PRINTF("postbox: attribute-list sizing failed\n");
         return false;
     }
     Si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(AttrBuf);
     if (!InitializeProcThreadAttributeList(Si.lpAttributeList, 2, 0, &AttrSize))
     {
-        std::printf("postbox: attribute-list init failed, error %lu\n", GetLastError());
+        PB_PRINTF("postbox: attribute-list init failed, error %lu\n", GetLastError());
         return false;
     }
     HANDLE Inherit[4] = { Section, nullptr, nullptr, nullptr };
@@ -210,19 +219,23 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
                                    Inherit, InheritCount * sizeof(Inherit[0]),
                                    nullptr, nullptr))
     {
-        std::printf("postbox: handle-list setup failed, error %lu\n", GetLastError());
+        PB_PRINTF("postbox: handle-list setup failed, error %lu\n", GetLastError());
         DeleteProcThreadAttributeList(Si.lpAttributeList);
         return false;
     }
 
     PROCESS_INFORMATION Pi{};
+    DWORD CreateFlags = EXTENDED_STARTUPINFO_PRESENT;
+#ifdef POSTBOX_PRODUCT
+    CreateFlags |= CREATE_NO_WINDOW;   // no console flash from the console loader
+#endif
     const BOOL Created = CreateProcessA(
-        nullptr, CommandLine, nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+        nullptr, CommandLine, nullptr, nullptr, TRUE, CreateFlags,
         nullptr, nullptr, &Si.StartupInfo, &Pi);
     DeleteProcThreadAttributeList(Si.lpAttributeList);
     if (!Created)
     {
-        std::printf("postbox: CreateProcess(%s) failed, error %lu\n",
+        PB_PRINTF("postbox: CreateProcess(%s) failed, error %lu\n",
                     Options.LoaderPath, GetLastError());
         return false;
     }
@@ -270,8 +283,8 @@ static void PublishHandoffKey(ClientSession& S)
     SecureZeroMemory(S.HandoffKey, sizeof(S.HandoffKey));
     S.HandoffKeyPending = false;
     g_HandoffPublishedAt = GetTickCount64();
-    std::printf("handoff: key published after loader-ready\n");
-    std::fflush(stdout);
+    PB_PRINTF("handoff: key published after loader-ready\n");
+    PB_FLUSH();
 }
 
 static void ExpireHandoffSection(ClientSession& S)
@@ -344,23 +357,14 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     std::memcpy(Req.Mac, Tag, sizeof(Tag));
     std::memcpy(Header, &Req, sizeof(Req));
     MemoryBarrier();
-    if (g_Event)
-        SetEvent(g_Event);
 
     const ULONGLONG Deadline = GetTickCount64() + TimeoutMs;
-    uint32_t ZeroReads = 0, RawChanges = 0;
-    uint64_t FirstRaw = 0;
     while (GetTickCount64() < Deadline)
     {
         ExpireHandoffSection(S);
 
         PostboxHeader Sealed{};
         std::memcpy(&Sealed, Header, sizeof(Sealed));
-        uint64_t Raw0 = 0;
-        std::memcpy(&Raw0, &Sealed, sizeof(Raw0));
-        if (Raw0 == 0) ++ZeroReads;
-        if (FirstRaw == 0) FirstRaw = Raw0;
-        else if (Raw0 != FirstRaw) ++RawChanges;
         PostboxHeader Resp = Sealed;
         if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Resp), S.Keys,
                                    S.SessionId, Nonce))
@@ -412,8 +416,6 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
         S.Status = VerifiedStatus;
         return true;
     }
-    std::printf("submit: raw_first=%llX zero_reads=%u raw_changes=%u\n",
-                static_cast<unsigned long long>(FirstRaw), ZeroReads, RawChanges);
     return false;
 }
 
@@ -439,22 +441,22 @@ static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
 
     if (HoldPingMs != 0)
     {
-        std::printf("hold: %u ms, ping every %u ms\n",
+        PB_PRINTF("hold: %u ms, ping every %u ms\n",
                     static_cast<unsigned>(HoldMs), static_cast<unsigned>(HoldPingMs));
-        std::fflush(stdout);
+        PB_FLUSH();
         for (;;)
         {
             if (GetTickCount64() >= Deadline)
                 break;
             if (!Submit(Header, Data, S, pb_ping, 0, 0, 1000))
             {
-                std::printf("hold: ping timeout or auth failure\n");
+                PB_PRINTF("hold: ping timeout or auth failure\n");
                 StopBestEffort(Header, Data, S);
                 return false;
             }
             if (S.Status != 0)
             {
-                std::printf("hold: ping status=0x%X\n", static_cast<unsigned>(S.Status));
+                PB_PRINTF("hold: ping status=0x%X\n", static_cast<unsigned>(S.Status));
                 StopBestEffort(Header, Data, S);
                 return false;
             }
@@ -465,13 +467,13 @@ static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
             const ULONGLONG Remaining = Deadline - Now;
             Sleep(static_cast<DWORD>(Remaining < HoldPingMs ? Remaining : HoldPingMs));
         }
-        std::printf("hold: done\n");
-        std::fflush(stdout);
+        PB_PRINTF("hold: done\n");
+        PB_FLUSH();
         return true;
     }
 
-    std::printf("hold: %u ms\n", static_cast<unsigned>(HoldMs));
-    std::fflush(stdout);
+    PB_PRINTF("hold: %u ms\n", static_cast<unsigned>(HoldMs));
+    PB_FLUSH();
     Sleep(HoldMs);
     return true;
 }
@@ -510,14 +512,14 @@ int PostboxClientMain(int argc, char** argv)
     if (!RandomBytes(Master, sizeof(Master)) || !RandomBytes(&SessionId, sizeof(SessionId)) ||
         SessionId == 0)
     {
-        std::printf("postbox: BCryptGenRandom failed\n");
+        PB_PRINTF("postbox: BCryptGenRandom failed\n");
         return 1;
     }
 
     FILETIME CreateTime{}, ExitTime{}, KernelTime{}, UserTime{};
     if (!GetProcessTimes(GetCurrentProcess(), &CreateTime, &ExitTime, &KernelTime, &UserTime))
     {
-        std::printf("postbox: GetProcessTimes failed, error %lu\n", GetLastError());
+        PB_PRINTF("postbox: GetProcessTimes failed, error %lu\n", GetLastError());
         return 1;
     }
     const uint64_t CreateTime64 =
@@ -543,7 +545,7 @@ int PostboxClientMain(int argc, char** argv)
         SecureZeroMemory(S.HandoffKey, sizeof(S.HandoffKey));
         S.HandoffKeyPending = false;
         SecureZeroMemory(Master, sizeof(Master));
-        std::printf("postbox: handoff section creation failed, error %lu\n", GetLastError());
+        PB_PRINTF("postbox: handoff section creation failed, error %lu\n", GetLastError());
         return 1;
     }
     SecureZeroMemory(&Handoff, sizeof(Handoff));
@@ -563,50 +565,20 @@ int PostboxClientMain(int argc, char** argv)
     SecureZeroMemory(MasterCopy, sizeof(MasterCopy));
     S.SessionId = SessionId;
 
-    std::printf("postbox: mailbox=%p data=%p handoff=%p\n",
-                static_cast<void*>(Header), static_cast<void*>(Data), g_HandoffView);
-    std::printf("postbox: unnamed handoff section inherited by loader\n");
-    std::printf("waiting up to 60 s for the driver...\n");
-    std::fflush(stdout);
-
-    if (!g_Event)
-        g_Event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    PB_PRINTF("postbox: unnamed handoff section inherited by loader\n");
+    PB_PRINTF("waiting up to 60 s for the driver...\n");
+    PB_FLUSH();
 
     // One ping stays in the mailbox until the driver starts: the timer's first work item
     // sees it. This makes the client/loader order irrelevant and keeps the lab scripted.
-    if (!Submit(Header, Data, S, pb_ping, (uint64_t) (uintptr_t) g_Event, 0, 60000))
+    if (!Submit(Header, Data, S, pb_ping, 0, 0, 60000))
     {
-        // TEMPORARY DIAGNOSTIC: show what the driver left in the mailbox and
-        // try to open it with the request nonce so the response fields are
-        // visible even when the MAC/seq check rejects it.
-        {
-            const uint8_t* Raw = reinterpret_cast<const uint8_t*>(Header);
-            char Hex[0x48 * 3 + 1] = {};
-            for (unsigned i = 0; i < sizeof(*Header); ++i)
-                std::snprintf(Hex + i * 3, 4, " %02X", Raw[i]);
-            std::printf("ping: raw mailbox:%s\n", Hex);
-            PostboxHeader Opened = *Header;
-            if (pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Opened), S.Keys,
-                                      S.SessionId, S.Nonce))
-            {
-                std::printf("ping: opened seq=%u ack=%u status=0x%X op=%u nonce=%llu "
-                            "session=%llX\n",
-                            Opened.Seq, Opened.Ack,
-                            static_cast<unsigned>(Opened.Status), Opened.Op,
-                            static_cast<unsigned long long>(Opened.Nonce),
-                            static_cast<unsigned long long>(Opened.SessionId));
-            }
-            else
-            {
-                std::printf("ping: mailbox header did not open\n");
-            }
-        }
-        std::printf("ping: timeout or auth failure (driver not mapped, wrong pid/VA/CreateTime, "
+        PB_PRINTF("ping: timeout or auth failure (driver not mapped, wrong pid/VA/CreateTime, "
                     "or key/session mismatch)\n");
         CloseHandoffSection(S);
         return 1;
     }
-    std::printf("ping: status=0x%X\n", static_cast<unsigned>(S.Status));
+    PB_PRINTF("ping: status=0x%X\n", static_cast<unsigned>(S.Status));
     if (S.Status != 0)
     {
         CloseHandoffSection(S);
@@ -621,8 +593,8 @@ int PostboxClientMain(int argc, char** argv)
     // with no pb_stop, so the driver must notice the client is gone on its own.
     if (Options.Kill)
     {
-        std::printf("kill: terminating without pb_stop\n");
-        std::fflush(stdout);
+        PB_PRINTF("kill: terminating without pb_stop\n");
+        PB_FLUSH();
         // D-05: TerminateProcess skips the ClientSession destructor, so wipe the
         // working keys and the mailbox explicitly before the abrupt exit.
         pb::WipePostboxKeys(&S.Keys);
@@ -633,7 +605,7 @@ int PostboxClientMain(int argc, char** argv)
         if (!RandomBytes(&KillExit, sizeof(KillExit)))
             KillExit = static_cast<uint32_t>(GetTickCount());
         TerminateProcess(GetCurrentProcess(), KillExit);
-        std::printf("kill: TerminateProcess failed, error %lu\n", GetLastError());
+        PB_PRINTF("kill: TerminateProcess failed, error %lu\n", GetLastError());
         return 1;
     }
 
@@ -647,12 +619,12 @@ int PostboxClientMain(int argc, char** argv)
     int y = 1111;
     if (!Submit(Header, Data, S, pb_read, reinterpret_cast<uint64_t>(&y), sizeof(y), 3000))
     {
-        std::printf("read: timeout or auth failure\n");
+        PB_PRINTF("read: timeout or auth failure\n");
         StopBestEffort(Header, Data, S);
         return 1;
     }
     std::memcpy(&x, Data, sizeof(x));
-    std::printf("read: status=0x%X x=%d y=%d\n",
+    PB_PRINTF("read: status=0x%X x=%d y=%d\n",
                 static_cast<unsigned>(S.Status), x, y);
     if (S.Status != 0 || x != 1111 || y != 1111)
     {
@@ -665,11 +637,11 @@ int PostboxClientMain(int argc, char** argv)
     std::memcpy(Data, &x, sizeof(x));
     if (!Submit(Header, Data, S, pb_write, reinterpret_cast<uint64_t>(&y), sizeof(y), 3000))
     {
-        std::printf("write: timeout or auth failure\n");
+        PB_PRINTF("write: timeout or auth failure\n");
         StopBestEffort(Header, Data, S);
         return 1;
     }
-    std::printf("write: status=0x%X x=%d y=%d\n",
+    PB_PRINTF("write: status=0x%X x=%d y=%d\n",
                 static_cast<unsigned>(S.Status), x, y);
     if (S.Status != 0 || y != 4242)
     {
@@ -682,11 +654,11 @@ int PostboxClientMain(int argc, char** argv)
     // misreported every failed read as an auth failure.
     if (!Submit(Header, Data, S, pb_read, 1, sizeof(x), 3000))
     {
-        std::printf("bad read: timeout or auth failure\n");
+        PB_PRINTF("bad read: timeout or auth failure\n");
         StopBestEffort(Header, Data, S);
         return 1;
     }
-    std::printf("bad read: status=0x%X\n", static_cast<unsigned>(S.Status));
+    PB_PRINTF("bad read: status=0x%X\n", static_cast<unsigned>(S.Status));
     if (S.Status != static_cast<int32_t>(0xC0000005))
     {
         StopBestEffort(Header, Data, S);
@@ -705,11 +677,11 @@ int PostboxClientMain(int argc, char** argv)
         if (!Submit(Header, Data, S, pb_write,
                     reinterpret_cast<uint64_t>(RoPage), sizeof(x), 3000))
         {
-            std::printf("bad write: timeout or auth failure\n");
+            PB_PRINTF("bad write: timeout or auth failure\n");
             StopBestEffort(Header, Data, S);
             return 1;
         }
-        std::printf("bad write: status=0x%X\n", static_cast<unsigned>(S.Status));
+        PB_PRINTF("bad write: status=0x%X\n", static_cast<unsigned>(S.Status));
         if (S.Status != static_cast<int32_t>(0xC0000005))
         {
             StopBestEffort(Header, Data, S);
@@ -727,23 +699,23 @@ int PostboxClientMain(int argc, char** argv)
     std::memcpy(Data, Pattern, sizeof(Pattern));
     if (!Submit(Header, Data, S, pb_write, reinterpret_cast<uint64_t>(Bulk), sizeof(Bulk), 5000))
     {
-        std::printf("bulk write: timeout or auth failure\n");
+        PB_PRINTF("bulk write: timeout or auth failure\n");
         StopBestEffort(Header, Data, S);
         return 1;
     }
-    std::printf("bulk write: status=0x%X bytes=0x%X\n",
+    PB_PRINTF("bulk write: status=0x%X bytes=0x%X\n",
                 static_cast<unsigned>(S.Status), static_cast<unsigned>(sizeof(Bulk)));
 
     std::memset(Data, 0, sizeof(Pattern));
     if (!Submit(Header, Data, S, pb_read, reinterpret_cast<uint64_t>(Bulk), sizeof(Bulk), 5000))
     {
-        std::printf("bulk read: timeout or auth failure\n");
+        PB_PRINTF("bulk read: timeout or auth failure\n");
         SecureZeroMemory(Data, PostboxDataMax);
         StopBestEffort(Header, Data, S);
         return 1;
     }
     const bool BulkOk = S.Status == 0 && std::memcmp(Data, Pattern, sizeof(Bulk)) == 0;
-    std::printf("bulk read: status=0x%X match=%d\n",
+    PB_PRINTF("bulk read: status=0x%X match=%d\n",
                 static_cast<unsigned>(S.Status), BulkOk ? 1 : 0);
     if (!BulkOk)
     {
@@ -779,11 +751,11 @@ int PostboxClientMain(int argc, char** argv)
         const bool TicksMode = Storm || Hold;
         if (!Submit(Header, Data, S, pb_nmi, GateAddress, 0, TimeoutMs))
         {
-            std::printf("nmi gate%s: timeout or auth failure\n", Label);
+            PB_PRINTF("nmi gate%s: timeout or auth failure\n", Label);
             StopBestEffort(Header, Data, S);
             return 1;
         }
-        std::printf("nmi gate%s: status=0x%X\n", Label,
+        PB_PRINTF("nmi gate%s: status=0x%X\n", Label,
                     static_cast<unsigned>(S.Status));
         if (S.Status != 0)
         {
@@ -792,10 +764,10 @@ int PostboxClientMain(int argc, char** argv)
         }
         uint64_t Count = 0;
         std::memcpy(&Count, Data, sizeof(Count));
-        std::printf("nmi gate%s: %s=%llu\n", Label,
+        PB_PRINTF("nmi gate%s: %s=%llu\n", Label,
                     TicksMode ? "ticks" : "handled",
                     static_cast<unsigned long long>(Count));
-        std::fflush(stdout);
+        PB_FLUSH();
         SecureZeroMemory(Data, PostboxDataMax);
     }
 
@@ -807,11 +779,11 @@ int PostboxClientMain(int argc, char** argv)
     {
         if (!Submit(Header, Data, S, pb_nmi_probe, 0, 0, 20000))
         {
-            std::printf("nmi probe: timeout or auth failure\n");
+            PB_PRINTF("nmi probe: timeout or auth failure\n");
             StopBestEffort(Header, Data, S);
             return 1;
         }
-        std::printf("nmi probe: status=0x%X\n", static_cast<unsigned>(S.Status));
+        PB_PRINTF("nmi probe: status=0x%X\n", static_cast<unsigned>(S.Status));
         if (S.Status != 0)
         {
             StopBestEffort(Header, Data, S);
@@ -826,7 +798,7 @@ int PostboxClientMain(int argc, char** argv)
         for (uint32_t i = 0; i < Cores; ++i)
         {
             const PostboxNmiProbeCore& Core = Result.Core[i];
-            std::printf("nmi core %u: count=%llu rip=%016llx rsp=%016llx user=%llu in_module=%llu\n",
+            PB_PRINTF("nmi core %u: count=%llu rip=%016llx rsp=%016llx user=%llu in_module=%llu\n",
                         static_cast<unsigned>(i),
                         static_cast<unsigned long long>(Core.Count),
                         static_cast<unsigned long long>(Core.Rip),
@@ -834,7 +806,7 @@ int PostboxClientMain(int argc, char** argv)
                         static_cast<unsigned long long>(Core.User),
                         static_cast<unsigned long long>(Core.InModule));
         }
-        std::fflush(stdout);
+        PB_FLUSH();
         SecureZeroMemory(Data, PostboxDataMax);
     }
 
@@ -845,13 +817,13 @@ int PostboxClientMain(int argc, char** argv)
         const uint32_t SpinMs = Options.NmiSpinMs;
         if (!Submit(Header, Data, S, pb_nmi_probe, SpinMs, 0, SpinMs + 10000))
         {
-            std::printf("nmi spin: timeout or auth failure\n");
+            PB_PRINTF("nmi spin: timeout or auth failure\n");
             StopBestEffort(Header, Data, S);
             return 1;
         }
-        std::printf("nmi spin: status=0x%X ms=%u\n",
+        PB_PRINTF("nmi spin: status=0x%X ms=%u\n",
                     static_cast<unsigned>(S.Status), static_cast<unsigned>(SpinMs));
-        std::fflush(stdout);
+        PB_FLUSH();
         if (S.Status != 0)
         {
             StopBestEffort(Header, Data, S);
@@ -865,11 +837,11 @@ int PostboxClientMain(int argc, char** argv)
         // detector load) and show the last record it rewrote.
         if (!Submit(Header, Data, S, pb_nmi_status, 0, 0, 5000))
         {
-            std::printf("nmi status: timeout or auth failure\n");
+            PB_PRINTF("nmi status: timeout or auth failure\n");
             StopBestEffort(Header, Data, S);
             return 1;
         }
-        std::printf("nmi status: status=0x%X\n", static_cast<unsigned>(S.Status));
+        PB_PRINTF("nmi status: status=0x%X\n", static_cast<unsigned>(S.Status));
         if (S.Status != 0)
         {
             StopBestEffort(Header, Data, S);
@@ -877,7 +849,7 @@ int PostboxClientMain(int argc, char** argv)
         }
         PostboxNmiStatus St{};
         std::memcpy(&St, Data, sizeof(St));
-        std::printf("nmi status: magic=0x%X active=%u ready=%u detector=%016llx+%llx writes=%llu last_core=%llu last_count=%llu last_user=%llu last_rip=%016llx last_rsp=%016llx refresh_active=%llu refresh_run=%llu refresh_count=%llu list=%016llx nt=%016llx+%llx pslist=%016llx apc_neutralized=%llu thread_start_spoofed=%llu dpc_routine=%016llx dpc_context=%016llx dpc_entry=%016llx\n",
+        PB_PRINTF("nmi status: magic=0x%X active=%u ready=%u detector=%016llx+%llx writes=%llu last_core=%llu last_count=%llu last_user=%llu last_rip=%016llx last_rsp=%016llx refresh_active=%llu refresh_run=%llu refresh_count=%llu list=%016llx nt=%016llx+%llx pslist=%016llx apc_neutralized=%llu thread_start_spoofed=%llu dpc_routine=%016llx dpc_context=%016llx dpc_entry=%016llx\n",
                     St.Magic, St.Active, St.Ready,
                     static_cast<unsigned long long>(St.DetectorBase),
                     static_cast<unsigned long long>(St.DetectorSize),
@@ -899,7 +871,7 @@ int PostboxClientMain(int argc, char** argv)
                     static_cast<unsigned long long>(St.DpcDeferredRoutine),
                     static_cast<unsigned long long>(St.DpcDeferredContext),
                     static_cast<unsigned long long>(St.DpcEntry));
-        std::fflush(stdout);
+        PB_FLUSH();
         SecureZeroMemory(Data, PostboxDataMax);
     }
 #endif
@@ -909,11 +881,11 @@ int PostboxClientMain(int argc, char** argv)
     {
         if (!Submit(Header, Data, S, pb_stack_probe, 0, 0, 5000))
         {
-            std::printf("stack probe: timeout or auth failure\n");
+            PB_PRINTF("stack probe: timeout or auth failure\n");
             StopBestEffort(Header, Data, S);
             return 1;
         }
-        std::printf("stack probe: status=0x%X\n", static_cast<unsigned>(S.Status));
+        PB_PRINTF("stack probe: status=0x%X\n", static_cast<unsigned>(S.Status));
         if (S.Status != 0)
         {
             StopBestEffort(Header, Data, S);
@@ -922,7 +894,7 @@ int PostboxClientMain(int argc, char** argv)
 
         PostboxStackProbeResult Result{};
         std::memcpy(&Result, Data, sizeof(Result));
-        std::printf("stack probe: magic=0x%X hidden=%u gadget=%016llx real_rsp=%016llx fake_top=%016llx real_ret=%016llx spoof_gadget=%016llx spoof_ret=%016llx\n",
+        PB_PRINTF("stack probe: magic=0x%X hidden=%u gadget=%016llx real_rsp=%016llx fake_top=%016llx real_ret=%016llx spoof_gadget=%016llx spoof_ret=%016llx\n",
                     Result.Magic, Result.Hidden,
                     static_cast<unsigned long long>(Result.Gadget),
                     static_cast<unsigned long long>(Result.RealRsp),
@@ -930,17 +902,17 @@ int PostboxClientMain(int argc, char** argv)
                     static_cast<unsigned long long>(Result.RealRet),
                     static_cast<unsigned long long>(Result.SpoofGadget),
                     static_cast<unsigned long long>(Result.SpoofRet));
-        std::printf("stack walk: frames=%llu mapped_returns=%llu hits=%016llx %016llx %016llx %016llx\n",
+        PB_PRINTF("stack walk: frames=%llu mapped_returns=%llu hits=%016llx %016llx %016llx %016llx\n",
                     static_cast<unsigned long long>(Result.StackScanned),
                     static_cast<unsigned long long>(Result.MappedHits),
                     static_cast<unsigned long long>(Result.Hit0),
                     static_cast<unsigned long long>(Result.Hit1),
                     static_cast<unsigned long long>(Result.Hit2),
                     static_cast<unsigned long long>(Result.Hit3));
-        std::printf("stack raw: hits=%llu scanned=%llu (executable window, informational)\n",
+        PB_PRINTF("stack raw: hits=%llu scanned=%llu (executable window, informational)\n",
                     static_cast<unsigned long long>(Result.RawHits),
                     static_cast<unsigned long long>(Result.RawScanned));
-        std::fflush(stdout);
+        PB_FLUSH();
         SecureZeroMemory(Data, PostboxDataMax);
     }
 #endif
@@ -962,12 +934,12 @@ int PostboxClientMain(int argc, char** argv)
         {
             PostboxNmiStatus St{};
             std::memcpy(&St, Data, sizeof(St));
-            std::printf("apc status: neutralized=%llu active=%u writes=%llu thread_start_spoofed=%llu\n",
+            PB_PRINTF("apc status: neutralized=%llu active=%u writes=%llu thread_start_spoofed=%llu\n",
                         static_cast<unsigned long long>(St.ApcNeutralized),
                         St.Active,
                         static_cast<unsigned long long>(St.Writes),
                         static_cast<unsigned long long>(St.ThreadStartSpoofed));
-            std::fflush(stdout);
+            PB_FLUSH();
             SecureZeroMemory(Data, PostboxDataMax);
         }
     }
@@ -975,10 +947,10 @@ int PostboxClientMain(int argc, char** argv)
 
     if (!Submit(Header, Data, S, pb_stop, 0, 0, 3000))
     {
-        std::printf("stop: timeout or auth failure\n");
+        PB_PRINTF("stop: timeout or auth failure\n");
         return 1;
     }
-    std::printf("stop: status=0x%X (timer cancelled; remap before the next run)\n",
+    PB_PRINTF("stop: status=0x%X (timer cancelled; remap before the next run)\n",
                 static_cast<unsigned>(S.Status));
     if (S.Status == 0)
     {
@@ -993,11 +965,6 @@ int PostboxClientMain(int argc, char** argv)
         WaitForSingleObject(g_LoaderProcess, 30000);
         CloseHandle(g_LoaderProcess);
         g_LoaderProcess = nullptr;
-    }
-    if (g_Event)
-    {
-        CloseHandle(g_Event);
-        g_Event = nullptr;
     }
     return S.Status == 0 ? 0 : 1;
 }
