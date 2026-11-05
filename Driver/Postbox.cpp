@@ -3349,6 +3349,14 @@ static bool PostboxInstallDpcSpoof(PostboxState* S)
         print(ERROR("Postbox: no function-entry DPC deref gadget"));
         return false;
     }
+#ifndef POSTBOX_ALLOW_MAPPED_DPC_CONTEXT
+    // The only routine we can dispatch to is mapped PostboxDpcRoutine. Putting
+    // it behind DeferredContext -> DpcEntry is still a mapped pointer chain;
+    // fail the channel closed instead of installing it.
+    PostboxStartFailure = 45;
+    print(ERROR("Postbox: no backed DPC routine; failing closed"));
+    return false;
+#endif
     S->WorkCtx->DpcEntry = (uint64_t) (uintptr_t) &PostboxDpcRoutine;
     S->Dpc->DeferredRoutine = (void*) (uintptr_t) Deref;
     S->Dpc->DeferredContext = (void*) &S->WorkCtx->DpcEntry;
