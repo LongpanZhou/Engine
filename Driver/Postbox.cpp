@@ -3398,6 +3398,11 @@ static void PostboxPollSpoof()
 extern "C" void PostboxWorkRoutine(void*)
 {
     PostboxState* State = PostboxStatePtr;
+    // The nt work thunk has already consumed [State+0x1000]. Clear the mapped
+    // entry for the worker run and teardown; it is repopulated only immediately
+    // before the next timer arm. The armed interval remains the unavoidable
+    // residency window because the nt DPC cannot write the entry itself.
+    if (State && PostboxCtx(State)) PostboxCtx(State)->Entry = 0;
 #ifdef STACK_SPOOF
     // The worker runs at PASSIVE_LEVEL and owns the shadow stack. Enable the
     // per-API wrappers only here; the DPC path keeps its direct calls and can
@@ -3449,9 +3454,12 @@ extern "C" void PostboxWorkRoutine(void*)
     // during the poll and skips the re-arm.
     if (State && PostboxCtx(State) &&
         __atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE))
+    {
+        PostboxCtx(State)->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
         (void) PostboxArm(PostboxPeriodMs,
                           PostboxPeriodMs <= 8u ? 1u :
                           (PostboxPeriodMs <= 100u ? 10u : 50u));
+    }
 #ifdef STACK_SPOOF
     // Leave the DPC and reaper paths on their direct-call branches.
     g_PostboxApiShadow = 0;
