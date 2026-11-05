@@ -275,6 +275,35 @@ static void TestWipePostboxKeys()
     CHECK(memcmp(&keys, zero, sizeof(keys)) == 0);   // and zero after
 }
 
+static void TestMaskPostboxKeys()
+{
+    pb::PostboxKeys keys{}, original{};
+    MakeKeys(&keys, 0x51);
+    memcpy(&original, &keys, sizeof(keys));
+
+    const uint64_t sessionId = 0x1122'3344'5566'7788ull;
+    pb::MaskPostboxKeys(&keys, sessionId);
+    CHECK(memcmp(&keys, &original, sizeof(keys)) != 0);   // masked at rest
+
+    // The same session id reverses the transform exactly.
+    pb::MaskPostboxKeys(&keys, sessionId);
+    CHECK(memcmp(&keys, &original, sizeof(keys)) == 0);
+
+    // A different session id does not.
+    pb::MaskPostboxKeys(&keys, sessionId);
+    pb::MaskPostboxKeys(&keys, sessionId ^ 1);
+    CHECK(memcmp(&keys, &original, sizeof(keys)) != 0);
+
+    // A zero session id is still a valid, non-identity mask.
+    pb::PostboxKeys zeroSession = original;
+    pb::MaskPostboxKeys(&zeroSession, 0);
+    CHECK(memcmp(&zeroSession, &original, sizeof(zeroSession)) != 0);
+
+    pb::WipePostboxKeys(&keys);
+    pb::WipePostboxKeys(&original);
+    pb::WipePostboxKeys(&zeroSession);
+}
+
 // ===========================================================================
 // 3. Nonce construction
 // ===========================================================================
@@ -998,6 +1027,7 @@ int main()
     TestDerivePostboxKeys();
     TestDerivePostboxKeysComposition();
     TestWipePostboxKeys();
+    TestMaskPostboxKeys();
     TestNonceConstruction();
 
     TestSealOpenHeaderAndBody();

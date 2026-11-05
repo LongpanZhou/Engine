@@ -2961,7 +2961,8 @@ static void PostboxIdleTick()
 // the caller-owned BufferVa, then publish the control block last.
 static bool PostboxRespond(uint64_t MailboxVa, uint64_t BodyVa, void* MailboxProcess,
                            uint32_t Seq, uint64_t Nonce, uint32_t RequestOp,
-                           int32_t Status, const uint8_t* Body, uint32_t BodyLen)
+                           int32_t Status, const uint8_t* Body, uint32_t BodyLen,
+                           const pb::PostboxKeys& Keys)
 {
     PostboxHeader Resp{};
     Resp.Seq = Seq;
@@ -2975,10 +2976,10 @@ static bool PostboxRespond(uint64_t MailboxVa, uint64_t BodyVa, void* MailboxPro
     Resp.SessionId = PostboxStatePtr->SessionId;
     Resp.BufferVa = BodyVa;
 
-    pb::SealRequestHeader(reinterpret_cast<uint8_t*>(&Resp), PostboxStatePtr->Keys,
+    pb::SealRequestHeader(reinterpret_cast<uint8_t*>(&Resp), Keys,
                           PostboxStatePtr->SessionId, Nonce);
     uint8_t Tag[16];
-    pb::MacResponseTag(Tag, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Seq, Seq,
+    pb::MacResponseTag(Tag, Keys, PostboxStatePtr->SessionId, Seq, Seq,
                        Status, Nonce, RequestOp,
                        reinterpret_cast<const uint8_t*>(&Resp), Body, BodyLen);
     __builtin_memcpy(Resp.Mac, Tag, sizeof(Tag));
@@ -3458,12 +3459,30 @@ extern "C" void PostboxWorkRoutine(void*)
 #endif
 }
 
+// The state page holds the derived key schedule masked. Unmask a worker-stack
+// copy for the duration of the poll and wipe it before returning; no other path
+// reads plaintext keys while the channel is live.
+struct PostboxKeyGuard
+{
+    pb::PostboxKeys Keys;
+
+    PostboxKeyGuard()
+    {
+        __builtin_memcpy(&Keys, &PostboxStatePtr->Keys, sizeof(Keys));
+        pb::MaskPostboxKeys(&Keys, PostboxStatePtr->SessionId);
+    }
+
+    ~PostboxKeyGuard() { pb::WipePostboxKeys(&Keys); }
+};
+
 // The poll body. The caller has already attached the worker to MailboxProcess and
 // holds its reference; this routine must not dereference it.
 static void PostboxPollAttached(void* MailboxProcess)
 {
     const uint64_t MailboxVa = PostboxStatePtr->MailboxVa;
     if (!MailboxVa) return;
+
+    PostboxKeyGuard KeyGuard;
 
     PostboxHeader Sealed{};
     if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &Sealed, sizeof(Sealed), false))
@@ -3479,14 +3498,14 @@ static void PostboxPollAttached(void* MailboxProcess)
     // same-Seq idle response is opened with the last nonce below.
     PostboxHeader Plain = Sealed;
     bool Candidate = pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Plain),
-                                           PostboxStatePtr->Keys,
+                                           KeyGuard.Keys,
                                            PostboxStatePtr->SessionId,
                                            PostboxStatePtr->LastNonce + 1);
     if (!Candidate)
     {
         PostboxHeader Idle = Sealed;
         if (pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Idle),
-                                  PostboxStatePtr->Keys,
+                                  KeyGuard.Keys,
                                   PostboxStatePtr->SessionId,
                                   PostboxStatePtr->LastNonce) &&
             Idle.SessionId == PostboxStatePtr->SessionId &&
@@ -3603,7 +3622,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
 
     uint8_t Tag[16];
-    pb::MacRequestTag(Tag, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Seq, Nonce, Op,
+    pb::MacRequestTag(Tag, KeyGuard.Keys, PostboxStatePtr->SessionId, Seq, Nonce, Op,
                       reinterpret_cast<const uint8_t*>(&Sealed), PostboxStatePtr->Stage, BodyLen);
     if (!pb::Mac128Equal(Tag, Sealed.Mac))
     {
@@ -3644,7 +3663,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         }
         else if (Op == pb_write)
         {
-            pb::OpenRequestBody(PostboxStatePtr->Stage, Size, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Nonce);
+            pb::OpenRequestBody(PostboxStatePtr->Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
             const bool Ok = PostboxCopySpoof(MailboxProcess, (address) Address,
                                         PostboxStatePtr->Stage, Size, true);
             Status = Ok ? 0 : (int32_t) 0xC0000005;
@@ -3656,7 +3675,7 @@ static void PostboxPollAttached(void* MailboxProcess)
                                         PostboxStatePtr->Stage, Size, false);
             if (Ok)
             {
-                pb::SealResponseBody(PostboxStatePtr->Stage, Size, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Nonce);
+                pb::SealResponseBody(PostboxStatePtr->Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
                 ResponseBody = PostboxStatePtr->Stage;
                 ResponseLen = Size;
             }
@@ -3721,7 +3740,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             if (Status == 0)
             {
                 __builtin_memcpy(PostboxStatePtr->Stage, &NmiCount, sizeof(NmiCount));
-                pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(NmiCount), PostboxStatePtr->Keys,
+                pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(NmiCount), KeyGuard.Keys,
                                      PostboxStatePtr->SessionId, Nonce);
                 ResponseBody = PostboxStatePtr->Stage;
                 ResponseLen = sizeof(NmiCount);
@@ -3751,7 +3770,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             {
                 __builtin_memcpy(PostboxStatePtr->Stage, &Result, sizeof(Result));
                 pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(Result),
-                                     PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
+                                     KeyGuard.Keys, PostboxStatePtr->SessionId,
                                      Nonce);
                 ResponseBody = PostboxStatePtr->Stage;
                 ResponseLen = sizeof(Result);
@@ -3793,7 +3812,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             ? PostboxStatePtr->WorkCtx->DpcEntry : 0;
         __builtin_memcpy(PostboxStatePtr->Stage, &St, sizeof(St));
         pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(St),
-                             PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
+                             KeyGuard.Keys, PostboxStatePtr->SessionId,
                              Nonce);
         ResponseBody = PostboxStatePtr->Stage;
         ResponseLen = sizeof(St);
@@ -3816,7 +3835,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         {
             __builtin_memcpy(PostboxStatePtr->Stage, &Result, sizeof(Result));
             pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(Result),
-                                 PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
+                                 KeyGuard.Keys, PostboxStatePtr->SessionId,
                                  Nonce);
             ResponseBody = PostboxStatePtr->Stage;
             ResponseLen = sizeof(Result);
@@ -3843,7 +3862,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         return;
     }
     if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Current),
-                               PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
+                               KeyGuard.Keys, PostboxStatePtr->SessionId,
                                Nonce))
     {
         PostboxWipe(&Current, sizeof(Current));
@@ -3865,7 +3884,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
 
     if (PostboxRespond(PostboxStatePtr->MailboxVa, BufferVa, MailboxProcess, Seq, Nonce, Op,
-                       Status, ResponseBody, ResponseLen))
+                       Status, ResponseBody, ResponseLen, KeyGuard.Keys))
     {
     }
     else
@@ -4081,6 +4100,9 @@ bool PostboxStart(const PostboxConfig* Config)
     uint8_t Master[32];
     for (uint32_t i = 0; i < sizeof(Master); ++i) Master[i] = Config->Key[i];
     pb::DerivePostboxKeys(&PostboxStatePtr->Keys, Master);   // wipes Master
+    // Keep only the masked schedule in the resident page. Every consumer
+    // unmasks a stack copy for the duration of the call.
+    pb::MaskPostboxKeys(&PostboxStatePtr->Keys, PostboxStatePtr->SessionId);
     PostboxWipe(&PostboxStatePtr->Cfg.Key, sizeof(PostboxStatePtr->Cfg.Key));
 
     if (!PostboxResolve())
@@ -4456,8 +4478,9 @@ bool VerifyPostboxStateWipe()
         Ok = false;
     }
 
-    // Live key material must be present: an all-zero key would make every MAC
-    // forgeable, and DerivePostboxKeys must have wiped its master.
+    // The masked key schedule must be present and non-zero: an all-zero blob
+    // would make every MAC forgeable after unmasking, and DerivePostboxKeys
+    // must have wiped its master.
     bool KeyNonZero = false;
     const uint8_t* Keys = (const uint8_t*) &PostboxStatePtr->Keys;
     for (uint32_t i = 0; i < sizeof(PostboxStatePtr->Keys); ++i)
@@ -4506,6 +4529,7 @@ bool VerifyPostboxRequestAuth()
     bool Ok = true;
     pb::PostboxKeys Keys = PostboxStatePtr->Keys;      // stack copy, wiped below
     const uint64_t SessionId = PostboxStatePtr->SessionId;
+    pb::MaskPostboxKeys(&Keys, SessionId);             // resident copy is masked
     const uint64_t Nonce = 0x1122334455667788ull;
     const uint32_t Seq = 1;
 
@@ -4667,6 +4691,7 @@ bool VerifyPostboxRespondTag()
     bool Ok = true;
     pb::PostboxKeys Keys = PostboxStatePtr->Keys;      // stack copy, wiped below
     const uint64_t SessionId = PostboxStatePtr->SessionId;
+    pb::MaskPostboxKeys(&Keys, SessionId);             // resident copy is masked
     const uint64_t Nonce = 0x8877665544332211ull;
     const uint32_t Seq = 2;
     const int32_t Status = 0;
