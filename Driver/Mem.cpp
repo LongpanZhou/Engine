@@ -430,6 +430,21 @@ void MemSetPreStartNtoskrnl(uint64_t Base)
 #endif // POSTBOX_JOB_ONLY
 }
 
+uint64_t MemPsInitialSystemProcess()
+{
+#ifdef POSTBOX_CHANNEL
+    PostboxMemCaches* Caches = PostboxGetMemCaches();
+    uint64_t Address = Caches ? Caches->PsInitialSystemProcess : 0;
+    if (!Address)
+        Address = __atomic_load_n(&CachedPsInitialSystemProcess, __ATOMIC_SEQ_CST);
+    return Address;
+#else
+    // Non-Postbox builds still use the import slot; the stealth target always
+    // takes the cached path above.
+    return (uint64_t) (uintptr_t) __imp_PsInitialSystemProcess;
+#endif
+}
+
 #ifdef DEBUG
 // Debug-only self-test (DriverEntry step 0.7): MemSetPreStartNtoskrnl must
 // resolve the two data exports to the same addresses the import slots carry,

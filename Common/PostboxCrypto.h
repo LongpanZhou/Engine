@@ -96,8 +96,8 @@ constexpr uint32_t kMacBytes = 16;
 constexpr uint32_t kSessionIdOffset = 0x28;
 constexpr uint32_t kBufferVaOffset = 0x30;
 constexpr uint32_t kBodyOffset = 0x48;           // body is caller-owned; no inline body
-constexpr uint32_t kMaxBodyBytes = PostboxDataMax;                 // 0xFFC0
-constexpr uint32_t kMaxBodyBlocks = (kMaxBodyBytes + 63u) / 64u;   // 1023
+constexpr uint32_t kMaxBodyBytes = PostboxDataMax;                 // 0x3FC0
+constexpr uint32_t kMaxBodyBlocks = (kMaxBodyBytes + 63u) / 64u;   // 255
 
 static_assert(sizeof(PostboxHeader) == kHeaderBytes, "PostboxHeader layout changed");
 static_assert(offsetof(PostboxHeader, Seq) == 0x00, "Seq offset changed");
@@ -113,7 +113,7 @@ static_assert(offsetof(PostboxHeader, BufferVa) == kBufferVaOffset, "BufferVa of
 static_assert(offsetof(PostboxHeader, Mac) == kMacOffset, "Mac offset changed");
 static_assert(kHeaderCipherOffset + kHeaderCipherBytes == kMacOffset, "control/tag overlap");
 static_assert(kMacOffset + kMacBytes == kHeaderBytes, "tag/header overlap");
-static_assert(kMaxBodyBytes == 0xFFC0, "body size changed");
+static_assert(kMaxBodyBytes == 0x3FC0, "body size changed");
 static_assert(kMaxBodyBlocks <= 1024, "AC-25 4.7 limits the body to 1024 blocks");
 
 // ---------------------------------------------------------------------------
@@ -239,7 +239,7 @@ inline uint64_t ChaCha20BlocksFor(size_t len)
 }
 
 // Returns false without writing if the requested range would wrap the 32-bit
-// block counter (counter + blocks > 2^32). With the protocol's 1023-block
+// block counter (counter + blocks > 2^32). With the protocol's 255-block
 // maximum and counter 0 this never happens.
 inline bool ChaCha20Keystream(uint8_t* out, size_t len, const uint8_t key[32],
                               const uint8_t nonce[12], uint32_t counter)
@@ -534,6 +534,33 @@ inline void DerivePostboxKeys(PostboxKeys* out, uint8_t master[32])
 
     SecureZero(block, sizeof(block));
     SecureZero(master, 32);
+}
+
+// The driver keeps the derived schedule masked in the state page and unmasks a
+// stack copy only while a poll authenticates a request or seals a response.
+// The mask is a public function of the session id, so this is not a
+// confidentiality boundary: it removes the plaintext key schedule from the
+// resident page that a raw memory scan would read. The transform is an XOR, so
+// the same call masks and unmasks.
+inline void MaskPostboxKeys(PostboxKeys* keys, uint64_t sessionId)
+{
+    uint8_t domain[32];
+    for (uint32_t i = 0; i < sizeof(domain); ++i)
+        domain[i] = static_cast<uint8_t>(0x5Bu + i * 7u);
+
+    uint8_t nonce[12] = {0};
+    for (uint32_t i = 0; i < 8; ++i)
+        nonce[i] = static_cast<uint8_t>(sessionId >> (8 * i));
+
+    uint8_t mask[64];
+    ChaCha20Block(mask, domain, nonce, 0);
+
+    uint8_t* p = reinterpret_cast<uint8_t*>(keys);
+    for (uint32_t i = 0; i < sizeof(*keys); ++i)
+        p[i] ^= mask[i];
+
+    SecureZero(domain, sizeof(domain));
+    SecureZero(mask, sizeof(mask));
 }
 
 // ---------------------------------------------------------------------------

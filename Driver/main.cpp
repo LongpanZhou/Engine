@@ -214,6 +214,21 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         print(ERROR("DriverEntry: VerifyProcessEnumeration() failed"));
 #endif
 
+#ifdef POSTBOX_CHANNEL
+    // Resolve the nt data exports before VerifyProcessLayout reads the System
+    // process. This keeps the product image free of the PsInitialSystemProcess
+    // import slot while preserving the pre-start layout check.
+    if (PostboxMode)
+    {
+        const auto* PostboxCfg = (const PostboxConfig*) RegistryPath;
+        uint32_t ConfigError = 0;
+        if (!PostboxConfigValid(*PostboxCfg, &ConfigError))
+            return static_cast<win::ntstatus>(
+                0xC0000000u | (ConfigError ? ConfigError : 30u));
+        MemSetPreStartNtoskrnl(PostboxCfg->Layout.NtoskrnlBase);
+    }
+#endif
+
     // DV-57: live EPROCESS/PEB layout check; fail closed if the target build
     // does not match the pinned 19041 offsets. The job-only build performs the
     // equivalent check inside PostboxRunJobs from its PsGetCurrentProcess import.

@@ -139,8 +139,8 @@ static void TestChaChaBlocksFor()
     CHECK(pb::ChaCha20BlocksFor(63) == 1);
     CHECK(pb::ChaCha20BlocksFor(64) == 1);
     CHECK(pb::ChaCha20BlocksFor(65) == 2);
-    CHECK(pb::ChaCha20BlocksFor(pb::kMaxBodyBytes) == pb::kMaxBodyBlocks);   // 1023
-    CHECK(pb::kMaxBodyBlocks == 1023);
+    CHECK(pb::ChaCha20BlocksFor(pb::kMaxBodyBytes) == pb::kMaxBodyBlocks);   // 255
+    CHECK(pb::kMaxBodyBlocks == 255);
 }
 
 static void TestChaChaCounterWrap()
@@ -275,6 +275,35 @@ static void TestWipePostboxKeys()
     CHECK(memcmp(&keys, zero, sizeof(keys)) == 0);   // and zero after
 }
 
+static void TestMaskPostboxKeys()
+{
+    pb::PostboxKeys keys{}, original{};
+    MakeKeys(&keys, 0x51);
+    memcpy(&original, &keys, sizeof(keys));
+
+    const uint64_t sessionId = 0x1122'3344'5566'7788ull;
+    pb::MaskPostboxKeys(&keys, sessionId);
+    CHECK(memcmp(&keys, &original, sizeof(keys)) != 0);   // masked at rest
+
+    // The same session id reverses the transform exactly.
+    pb::MaskPostboxKeys(&keys, sessionId);
+    CHECK(memcmp(&keys, &original, sizeof(keys)) == 0);
+
+    // A different session id does not.
+    pb::MaskPostboxKeys(&keys, sessionId);
+    pb::MaskPostboxKeys(&keys, sessionId ^ 1);
+    CHECK(memcmp(&keys, &original, sizeof(keys)) != 0);
+
+    // A zero session id is still a valid, non-identity mask.
+    pb::PostboxKeys zeroSession = original;
+    pb::MaskPostboxKeys(&zeroSession, 0);
+    CHECK(memcmp(&zeroSession, &original, sizeof(zeroSession)) != 0);
+
+    pb::WipePostboxKeys(&keys);
+    pb::WipePostboxKeys(&original);
+    pb::WipePostboxKeys(&zeroSession);
+}
+
 // ===========================================================================
 // 3. Nonce construction
 // ===========================================================================
@@ -372,7 +401,7 @@ static void TestSealOpenWrongNonceFails()
 
 static void TestSealOpenMaxBody()
 {
-    // The protocol's maximum body: 0xFFC0 bytes = 1023 ChaCha blocks.
+    // The protocol's maximum body: 0x3FC0 bytes = 255 ChaCha blocks.
     static uint8_t body[pb::kMaxBodyBytes];
     for (uint32_t i = 0; i < pb::kMaxBodyBytes; ++i)
         body[i] = static_cast<uint8_t>(i * 13 + 7);
@@ -851,7 +880,7 @@ static void TestProtocolConstants()
     // Postbox.h constants the driver and the loader both depend on.
     CHECK(PostboxBytes == 0x48);
     CHECK(PostboxDataAt == 0x48);
-    CHECK(PostboxDataMax == 0xFFC0);
+    CHECK(PostboxDataMax == 0x3FC0);
     CHECK(PostboxSectionBytes == 0x1000);
     CHECK(PostboxSectionHandoffVersion == 2);
     CHECK(PostboxLayoutVersion == 1);
@@ -884,7 +913,7 @@ static void TestProtocolConstants()
     CHECK(pb::kSessionIdOffset == 0x28);
     CHECK(pb::kBufferVaOffset == 0x30);
     CHECK(pb::kBodyOffset == 0x48);
-    CHECK(pb::kMaxBodyBlocks == 1023);
+    CHECK(pb::kMaxBodyBlocks == 255);
 
     // config field offsets the loader writes and the driver reads
     CHECK(offsetof(PostboxConfig, Magic) == 0x00);
@@ -998,6 +1027,7 @@ int main()
     TestDerivePostboxKeys();
     TestDerivePostboxKeysComposition();
     TestWipePostboxKeys();
+    TestMaskPostboxKeys();
     TestNonceConstruction();
 
     TestSealOpenHeaderAndBody();
