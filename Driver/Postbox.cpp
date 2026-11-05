@@ -1330,6 +1330,22 @@ static void PostboxNmiFindNt(PostboxState* S, address Nt)
 {
     S->NmiSanitize.NtBase = (uint64_t) (uintptr_t) Nt;
     S->NmiSanitize.NtSize = 0;
+    // Prefer the PE optional header. The module-list cache can legitimately be
+    // absent on a failed/partial pre-start path, and without SizeOfImage the
+    // gadget scanner cannot run at all.
+    {
+        const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
+        if (Dos->e_magic == 0x5A4D)
+        {
+            const auto* Nth = (const _IMAGE_NT_HEADERS64*)
+                ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+            if (Nth->Signature == 0x00004550 && Nth->OptionalHeader.SizeOfImage)
+            {
+                S->NmiSanitize.NtSize = Nth->OptionalHeader.SizeOfImage;
+                return;
+            }
+        }
+    }
     const uint64_t Head = S->Caches.PsLoadedModuleList;
     if (!Head) return;
     auto* List = (_LIST_ENTRY*) (uintptr_t) Head;
@@ -3264,15 +3280,34 @@ static void PostboxDpcRoutine(void*, void*, void*, void*)
 static bool PostboxInstallDpcSpoof(PostboxState* S)
 {
     if (!S || !S->Dpc || !S->WorkCtx) return false;
-    const uint64_t Nt = S->NmiSanitize.NtBase;
-    const uint64_t NtSize = S->NmiSanitize.NtSize;
-    if (!Nt || !NtSize) return false;
+    uint64_t Nt = S->NmiSanitize.NtBase;
+    uint64_t NtSize = S->NmiSanitize.NtSize;
+    if (!Nt) Nt = (uint64_t) (uintptr_t) GetNtoskrnl();
+    if (Nt && !NtSize)
+    {
+        const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
+        if (Dos->e_magic == 0x5A4D)
+        {
+            const auto* Nth = (const _IMAGE_NT_HEADERS64*)
+                ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+            if (Nth->Signature == 0x00004550)
+                NtSize = Nth->OptionalHeader.SizeOfImage;
+        }
+        S->NmiSanitize.NtBase = Nt;
+        S->NmiSanitize.NtSize = NtSize;
+    }
+    if (!Nt || !NtSize)
+    {
+        PostboxStartFailure = 42;
+        return false;
+    }
     // Both used gadgets must be exact function entries with .pdata coverage
     // (or the test-only override). Refuse to start rather than leave a mapped
     // routine or a mid-function target in KDPC/WORK_QUEUE_ITEM.
     const uint64_t Deref = PostboxNmiFindDpcDerefGadget(Nt, NtSize);
     if (!Deref)
     {
+        PostboxStartFailure = 43;
         print(ERROR("Postbox: no function-entry DPC deref gadget"));
         return false;
     }
@@ -3283,6 +3318,7 @@ static bool PostboxInstallDpcSpoof(PostboxState* S)
     S->WorkJump = PostboxNmiFindWorkJumpGadget(Nt, NtSize);
     if (!S->WorkJump)
     {
+        PostboxStartFailure = 44;
         print(ERROR("Postbox: no function-entry work jump gadget"));
         return false;
     }
@@ -3424,10 +3460,15 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
 
     const uint32_t Seq = Plain.Seq;
+    // Keep the authenticated scalars off the spoofed stack frame; nested
+    // PostboxCopySpoof calls must not be able to perturb the values used for
+    // the re-read/response checks.
+    const uint64_t Nonce = Plain.Nonce;
+    const uint64_t BufferVa = Plain.BufferVa;
     const bool SameSeq = (static_cast<int32_t>(Seq - PostboxStatePtr->LastSeq) == 0);
     const PostboxSeqVerdict SeqVerdict = PostboxSequenceVerdict(
         Seq, PostboxStatePtr->LastSeq, Plain.SessionId, PostboxStatePtr->SessionId,
-        Plain.Nonce, PostboxStatePtr->LastNonce, Plain.Ack);
+        Nonce, PostboxStatePtr->LastNonce, Plain.Ack);
 
     if (SeqVerdict == PostboxSeqVerdict::Reject)
     {
@@ -3445,7 +3486,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxWipe(&Sealed, sizeof(Sealed));
         return;
     }
-    if (SeqVerdict == PostboxSeqVerdict::AuthFailure || Plain.Nonce != PostboxStatePtr->LastNonce + 1)
+    if (SeqVerdict == PostboxSeqVerdict::AuthFailure || Nonce != PostboxStatePtr->LastNonce + 1)
     {
         if (PostboxStatePtr->AuthFailures != 0xFFFFFFFFu) ++PostboxStatePtr->AuthFailures;
         PostboxDeadTick();
@@ -3500,7 +3541,7 @@ static void PostboxPollAttached(void* MailboxProcess)
 #endif
                                0;
 
-    const address DataVa = (address) Plain.BufferVa;
+    const address DataVa = (address) BufferVa;
     if (BodyLen != 0 &&
         !PostboxCopySpoof(MailboxProcess, DataVa, PostboxStatePtr->Stage, BodyLen, false))
     {
@@ -3513,7 +3554,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
 
     uint8_t Tag[16];
-    pb::MacRequestTag(Tag, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Seq, Plain.Nonce, Op,
+    pb::MacRequestTag(Tag, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Seq, Nonce, Op,
                       reinterpret_cast<const uint8_t*>(&Sealed), PostboxStatePtr->Stage, BodyLen);
     if (!pb::Mac128Equal(Tag, Sealed.Mac))
     {
@@ -3529,7 +3570,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     // Authenticated. Consume the sequence/nonce before any response write: if the response
     // is lost, the client's next request is Seq + 1 and must not look like a replay.
     PostboxStatePtr->LastSeq = Seq;
-    PostboxStatePtr->LastNonce = Plain.Nonce;
+    PostboxStatePtr->LastNonce = Nonce;
     PostboxDeadReset();
     PostboxIdleTicks = 0;
     if (PostboxPeriodMs != 4)
@@ -3548,13 +3589,13 @@ static void PostboxPollAttached(void* MailboxProcess)
         // the channel from becoming an arbitrary-process R/W primitive for anyone who can
         // write the mailbox. Cross-process access needs an allowlist. The range and
         // header-overlap rules live in Common/Postbox.h (PostboxRequestRangeOk).
-        if (!PostboxRequestRangeOk(Op, Size, Address, Plain.BufferVa, MailboxVa, StageBytes))
+        if (!PostboxRequestRangeOk(Op, Size, Address, BufferVa, MailboxVa, StageBytes))
         {
             Status = (int32_t) 0xC000000D;          // STATUS_INVALID_PARAMETER
         }
         else if (Op == pb_write)
         {
-            pb::OpenRequestBody(PostboxStatePtr->Stage, Size, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Plain.Nonce);
+            pb::OpenRequestBody(PostboxStatePtr->Stage, Size, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Nonce);
             const bool Ok = PostboxCopySpoof(MailboxProcess, (address) Address,
                                         PostboxStatePtr->Stage, Size, true);
             Status = Ok ? 0 : (int32_t) 0xC0000005;
@@ -3566,7 +3607,7 @@ static void PostboxPollAttached(void* MailboxProcess)
                                         PostboxStatePtr->Stage, Size, false);
             if (Ok)
             {
-                pb::SealResponseBody(PostboxStatePtr->Stage, Size, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Plain.Nonce);
+                pb::SealResponseBody(PostboxStatePtr->Stage, Size, PostboxStatePtr->Keys, PostboxStatePtr->SessionId, Nonce);
                 ResponseBody = PostboxStatePtr->Stage;
                 ResponseLen = Size;
             }
@@ -3632,7 +3673,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             {
                 __builtin_memcpy(PostboxStatePtr->Stage, &NmiCount, sizeof(NmiCount));
                 pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(NmiCount), PostboxStatePtr->Keys,
-                                     PostboxStatePtr->SessionId, Plain.Nonce);
+                                     PostboxStatePtr->SessionId, Nonce);
                 ResponseBody = PostboxStatePtr->Stage;
                 ResponseLen = sizeof(NmiCount);
             }
@@ -3662,7 +3703,7 @@ static void PostboxPollAttached(void* MailboxProcess)
                 __builtin_memcpy(PostboxStatePtr->Stage, &Result, sizeof(Result));
                 pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(Result),
                                      PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
-                                     Plain.Nonce);
+                                     Nonce);
                 ResponseBody = PostboxStatePtr->Stage;
                 ResponseLen = sizeof(Result);
             }
@@ -3704,7 +3745,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         __builtin_memcpy(PostboxStatePtr->Stage, &St, sizeof(St));
         pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(St),
                              PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
-                             Plain.Nonce);
+                             Nonce);
         ResponseBody = PostboxStatePtr->Stage;
         ResponseLen = sizeof(St);
     }
@@ -3727,7 +3768,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             __builtin_memcpy(PostboxStatePtr->Stage, &Result, sizeof(Result));
             pb::SealResponseBody(PostboxStatePtr->Stage, sizeof(Result),
                                  PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
-                                 Plain.Nonce);
+                                 Nonce);
             ResponseBody = PostboxStatePtr->Stage;
             ResponseLen = sizeof(Result);
         }
@@ -3736,8 +3777,12 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     // Do not publish a response body after the client has moved on. This narrows the
     // timeout/body-overwrite race; the stage keeps the MAC and the published bytes identical.
+    // Zero-body ops (ping/stop) cannot overwrite a body, and the re-read is the
+    // path that currently sees the spoofed frame's transient state; skip it for them.
     PostboxHeader CurrentSealed{};
     PostboxHeader Current = CurrentSealed;
+    if (Op == pb_read || Op == pb_write)
+    {
     if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &CurrentSealed,
                           sizeof(CurrentSealed), false))
     {
@@ -3750,7 +3795,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
     if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Current),
                                PostboxStatePtr->Keys, PostboxStatePtr->SessionId,
-                               Plain.Nonce))
+                               Nonce))
     {
         PostboxWipe(&Current, sizeof(Current));
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
@@ -3759,7 +3804,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxWipe(PostboxStatePtr->Stage, BodyBytes);
         return;
     }
-    if (Current.Seq != Seq || Current.Nonce != Plain.Nonce)
+    if (Current.Seq != Seq || Current.Nonce != Nonce)
     {
         PostboxWipe(&Current, sizeof(Current));
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
@@ -3767,9 +3812,10 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxWipe(&Sealed, sizeof(Sealed));
         PostboxWipe(PostboxStatePtr->Stage, BodyBytes);
         return;
+    }
     }
 
-    if (PostboxRespond(MailboxVa, Plain.BufferVa, MailboxProcess, Seq, Plain.Nonce, Op,
+    if (PostboxRespond(PostboxStatePtr->MailboxVa, BufferVa, MailboxProcess, Seq, Nonce, Op,
                        Status, ResponseBody, ResponseLen))
     {
     }
@@ -4177,7 +4223,6 @@ bool PostboxStart(const PostboxConfig* Config)
     // targets in KDPC/WORK_QUEUE_ITEM.
     if (!PostboxInstallDpcSpoof(PostboxStatePtr))
     {
-        PostboxStartFailure = 40;
         PostboxCancel();
         PostboxFreeStage();
         PostboxReleaseProcess();
