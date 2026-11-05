@@ -65,6 +65,11 @@ PostboxWorkEntry:
     call PostboxDrainThreadApcs
     movl $0, PostboxInFlight(%rip)
     addq $0x28, %rsp
+    movq PostboxStatePtr(%rip), %rax
+    testq %rax, %rax
+    jz 3f
+    cmpq $0, 0x1028(%rax)
+    jne 3f
     cmpl $0, PostboxTeardownPending(%rip)
     je 3f
     movq PostboxStatePtr(%rip), %rcx
@@ -82,6 +87,11 @@ PostboxWorkEpilogue:
     call PostboxDrainThreadApcs
     addq $8, %rsp
     movl $0, PostboxInFlight(%rip)
+    movq PostboxStatePtr(%rip), %rax
+    testq %rax, %rax
+    jz 3f
+    cmpq $0, 0x1028(%rax)
+    jne 3f
     cmpl $0, PostboxTeardownPending(%rip)
     je 3f
     movq PostboxStatePtr(%rip), %rcx
@@ -97,6 +107,11 @@ PostboxWorkEpilogue:
     call PostboxDrainThreadApcs
     movl $0, PostboxInFlight(%rip)
     addq $0x28, %rsp
+    movq PostboxStatePtr(%rip), %rax
+    testq %rax, %rax
+    jz 3f
+    cmpq $0, 0x1028(%rax)
+    jne 3f
     cmpl $0, PostboxTeardownPending(%rip)
     je 3f
     movq PostboxStatePtr(%rip), %rcx
@@ -106,6 +121,21 @@ PostboxWorkEpilogue:
 3:
     ret
 #endif
+
+    .text
+    .globl PostboxEventThreadEntry
+PostboxEventThreadEntry:
+    movl $1, PostboxInFlight(%rip)
+    subq $0x28, %rsp
+    call PostboxEventLoop
+    addq $0x28, %rsp
+    movl $0, PostboxInFlight(%rip)
+    movq PostboxStatePtr(%rip), %rcx
+    testq %rcx, %rcx
+    jz 1f
+    jmp PostboxReaperEntry
+1:
+    ret
 
     .text
     .globl PostboxReaperEntry

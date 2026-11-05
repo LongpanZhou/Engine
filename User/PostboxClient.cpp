@@ -58,6 +58,7 @@ static bool RandomBytes(void* Buffer, size_t Size)
 // session keys are already derived, so the client keeps working if the loader was
 // fast.
 static HANDLE g_HandoffSection = nullptr;
+static HANDLE g_Event = nullptr;
 static HANDLE g_LoaderProcess = nullptr;
 static void* g_HandoffView = nullptr;
 static ULONGLONG g_HandoffWipeAt = 0;
@@ -343,6 +344,8 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     std::memcpy(Req.Mac, Tag, sizeof(Tag));
     std::memcpy(Header, &Req, sizeof(Req));
     MemoryBarrier();
+    if (g_Event)
+        SetEvent(g_Event);
 
     const ULONGLONG Deadline = GetTickCount64() + TimeoutMs;
     uint32_t ZeroReads = 0, RawChanges = 0;
@@ -566,9 +569,12 @@ int PostboxClientMain(int argc, char** argv)
     std::printf("waiting up to 60 s for the driver...\n");
     std::fflush(stdout);
 
+    if (!g_Event)
+        g_Event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
     // One ping stays in the mailbox until the driver starts: the timer's first work item
     // sees it. This makes the client/loader order irrelevant and keeps the lab scripted.
-    if (!Submit(Header, Data, S, pb_ping, 0, 0, 60000))
+    if (!Submit(Header, Data, S, pb_ping, (uint64_t) (uintptr_t) g_Event, 0, 60000))
     {
         // TEMPORARY DIAGNOSTIC: show what the driver left in the mailbox and
         // try to open it with the request nonce so the response fields are
@@ -987,6 +993,11 @@ int PostboxClientMain(int argc, char** argv)
         WaitForSingleObject(g_LoaderProcess, 30000);
         CloseHandle(g_LoaderProcess);
         g_LoaderProcess = nullptr;
+    }
+    if (g_Event)
+    {
+        CloseHandle(g_Event);
+        g_Event = nullptr;
     }
     return S.Status == 0 ? 0 : 1;
 }
