@@ -368,13 +368,11 @@ struct PostboxState
 {
     PostboxConfig Cfg;
     pb::PostboxKeys Keys;
-    // The KTIMER/KDPC live in the detached KFWk pool block, not this page. The
-    // pad preserves the historical state-page offsets (E3 is pinned at 0x308)
-    // while keeping the page free of the timer-table objects.
-    PostboxTimer* Timer;
-    PostboxDpc* Dpc;
-    uint8_t TimerDpcPad[0x70];
-    PostboxWorkContext* WorkCtx;
+    // The KFWk context (entry/process/stage/import base/work item/timer/DPC)
+    // lives in the second page of this independent allocation at State+0x1000;
+    // no pointer to it is stored here. The pad preserves the historical
+    // state-page offsets (E3 is pinned at 0x308).
+    uint8_t CtxPad[0x88];
     uint64_t WorkJump;
     void* Process;
     uint8_t* Stage;
@@ -424,6 +422,16 @@ static_assert(sizeof(PostboxState) <= 0x800, "PostboxState overlaps the fake NMI
 #ifdef E3_DPC_PROBE
 static_assert(offsetof(PostboxState, E3) == 0x308, "E3 result offset changed");
 #endif
+
+// The KFWk context is the second page of the same independent allocation.
+static constexpr uint32_t PostboxCtxOffset = 0x1000;
+static PostboxWorkContext* PostboxCtx(const PostboxState* S)
+{
+    return S ? (PostboxWorkContext*) ((uint8_t*) (uintptr_t) S + PostboxCtxOffset)
+             : nullptr;
+}
+static_assert(PostboxCtxOffset >= sizeof(PostboxState), "state/context overlap");
+
 // External linkage: PostboxReaper.S loads this directly on the worker's
 // terminal path.
 extern "C" PostboxState* PostboxStatePtr = nullptr;
@@ -444,7 +452,7 @@ PostboxMemCaches* PostboxGetMemCaches()
 static uint64_t PostboxImportBase(const PostboxState* S)
 {
     if (!S) return 0;
-    if (S->WorkCtx && S->WorkCtx->ImportBase) return S->WorkCtx->ImportBase;
+    if (PostboxCtx(S) && PostboxCtx(S)->ImportBase) return PostboxCtx(S)->ImportBase;
     return S->ImportBase;
 }
 
@@ -2921,7 +2929,7 @@ static bool PostboxStackProbeRun(void* MailboxProcess, address DataVa,
 static void PostboxCancel()
 {
     __atomic_store_n(&PostboxRunning, 0, __ATOMIC_RELEASE);
-    PostboxCancelTimer(PostboxStatePtr->Timer);
+    PostboxCancelTimer(&PostboxCtx(PostboxStatePtr)->Timer);
     PostboxFlushQueuedDpcs();
 #ifdef NMI_SANITIZE
     PostboxNmiSanitizeStop(PostboxStatePtr);
@@ -2956,7 +2964,7 @@ static bool PostboxArm(uint32_t PeriodMs, uint32_t ToleranceMs)
     const uint32_t Period = PeriodMs;
 #endif
     return PostboxSetCoalescableTimer(
-        PostboxStatePtr->Timer, Due, Period, ToleranceMs, PostboxStatePtr->Dpc) == 0;
+        &PostboxCtx(PostboxStatePtr)->Timer, Due, Period, ToleranceMs, &PostboxCtx(PostboxStatePtr)->Dpc) == 0;
 }
 
 // Slow the timer after a run of idle polls. Also called on a failed lookup/header read.
@@ -3036,7 +3044,7 @@ static void PostboxWipe(void* Data, size_t Size)
 static void PostboxFreeStage()
 {
     if (!PostboxStatePtr) return;
-    PostboxWorkContext* Ctx = PostboxStatePtr->WorkCtx;
+    PostboxWorkContext* Ctx = PostboxCtx(PostboxStatePtr);
     uint8_t* Stage = Ctx ? Ctx->Stage : PostboxStatePtr->Stage;
     const bool Independent = Ctx ? (Ctx->StageIndependent != 0)
                                  : PostboxStatePtr->StageIndependent;
@@ -3127,17 +3135,9 @@ static void PostboxFreeStatePage()
     // it out first; the g_Mm* macros must not be used after the exchange because
     // PostboxStatePtr is already null.
     const address Free = PostboxImportFrom(State, State->Imports.MmFreeIndependentPages);
-    const address FreePool = PostboxImportFrom(State, State->Imports.ExFreePool);
-    PostboxWorkContext* Ctx = State->WorkCtx;
-    State->WorkCtx = nullptr;
-    if (Ctx && FreePool)
-    {
-        PostboxWipe(Ctx, sizeof(*Ctx));
-        ((FnExFreePool) FreePool)(Ctx);
-    }
-    PostboxWipe(State, 0x1000);
+    PostboxWipe(State, 0x2000);
     if (Free)
-        ((FnMmFreeIndependentPages) Free)(State, 0x1000);
+        ((FnMmFreeIndependentPages) Free)(State, 0x2000);
 }
 
 // Reaper thread body. The assembly entry calls this at PASSIVE with the state
@@ -3203,18 +3203,9 @@ extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan*
     PostboxFreeShadow();
 #endif
 
-    // The work item is idle and the worker has cleared its mapped entry. Free
-    // the detached context before the state page that holds the pointer.
-    {
-        const address FreePool = PostboxImportFrom(State, State->Imports.ExFreePool);
-        PostboxWorkContext* Ctx = State->WorkCtx;
-        State->WorkCtx = nullptr;
-        if (Ctx && FreePool)
-        {
-            PostboxWipe(Ctx, sizeof(*Ctx));
-            ((FnExFreePool) FreePool)(Ctx);
-        }
-    }
+    // The work item is idle and the worker has cleared its mapped entry. The
+    // context is the second page of the same allocation, so the final page wipe
+    // covers it.
 
     // Exchange first so a concurrent stop cannot free the same page twice. If a
     // new state page replaced this one, leave the old page alone.
@@ -3225,9 +3216,9 @@ extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan*
         return 0;
 
     // No timer/DPC can be queued now (Running == 0 and the grace period has
-    // elapsed); wipe the whole page, including the timer/DPC/import residue.
-    PostboxWipe(State, 0x1000);
-    ((FnMmFreeIndependentPages) Free)(State, 0x1000);
+    // elapsed); wipe both pages, including the context and timer/DPC residue.
+    PostboxWipe(State, 0x2000);
+    ((FnMmFreeIndependentPages) Free)(State, 0x2000);
 
     Plan->Base = Base;
     Plan->Size = Size;
@@ -3281,7 +3272,7 @@ static void PostboxReleaseProcess()
     if (__atomic_load_n(&PostboxPollRefs, __ATOMIC_ACQUIRE) != 0)
         return;
 
-    PostboxWorkContext* Ctx = PostboxStatePtr->WorkCtx;
+    PostboxWorkContext* Ctx = PostboxCtx(PostboxStatePtr);
     void* Process = Ctx ? Ctx->Process : PostboxStatePtr->Process;
     if (Ctx) Ctx->Process = nullptr;
     PostboxStatePtr->Process = nullptr;
@@ -3326,7 +3317,7 @@ static void PostboxDeadTick()
 // a .pdata-covered nt jmp-[rcx] thunk and [Context] is the mapped work entry.
 static bool PostboxInstallDpcSpoof(PostboxState* S)
 {
-    if (!S || !S->Dpc || !S->WorkCtx) return false;
+    if (!S || !PostboxCtx(S)) return false;
     uint64_t Nt = S->NmiSanitize.NtBase;
     uint64_t NtSize = S->NmiSanitize.NtSize;
     if (!Nt) Nt = (uint64_t) (uintptr_t) GetNtoskrnl();
@@ -3374,13 +3365,13 @@ static bool PostboxInstallDpcSpoof(PostboxState* S)
         print(ERROR("Postbox: no .pdata-covered work jump thunk"));
         return false;
     }
-    S->WorkCtx->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
-    S->WorkCtx->QueueWork.List.Flink = nullptr;
-    S->WorkCtx->QueueWork.List.Blink = nullptr;
-    S->WorkCtx->QueueWork.WorkerRoutine = (void*) (uintptr_t) S->WorkJump;
-    S->WorkCtx->QueueWork.Parameter = S->WorkCtx;
-    S->Dpc->DeferredRoutine = (void*) (uintptr_t) QueueFn;
-    S->Dpc->DeferredContext = (void*) S->WorkCtx;
+    PostboxCtx(S)->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
+    PostboxCtx(S)->QueueWork.List.Flink = nullptr;
+    PostboxCtx(S)->QueueWork.List.Blink = nullptr;
+    PostboxCtx(S)->QueueWork.WorkerRoutine = (void*) (uintptr_t) S->WorkJump;
+    PostboxCtx(S)->QueueWork.Parameter = PostboxCtx(S);
+    PostboxCtx(S)->Dpc.DeferredRoutine = (void*) (uintptr_t) QueueFn;
+    PostboxCtx(S)->Dpc.DeferredContext = (void*) PostboxCtx(S);
     print(INFO("Postbox: DPC work queue %p (+0x%x), work entry thunk %p"),
           (void*) (uintptr_t) QueueFn, QueueDisp, (void*) (uintptr_t) S->WorkJump);
     return true;
@@ -3456,7 +3447,7 @@ extern "C" void PostboxWorkRoutine(void*)
     // timer after each poll. This runs at PASSIVE and before the spoof gate is
     // cleared, so the timer set uses the shadow stack. A stop sets Running=0
     // during the poll and skips the re-arm.
-    if (State && State->Timer &&
+    if (State && PostboxCtx(State) &&
         __atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE))
         (void) PostboxArm(PostboxPeriodMs,
                           PostboxPeriodMs <= 8u ? 1u :
@@ -3494,7 +3485,7 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     // The stage and process pointers live in the detached KFWk block, not in
     // the state page. Keep the stage address in a local for the poll body.
-    PostboxWorkContext* const W = PostboxStatePtr->WorkCtx;
+    PostboxWorkContext* const W = PostboxCtx(PostboxStatePtr);
     if (!W || !W->Stage) return;
     uint8_t* const Stage = W->Stage;
 
@@ -3825,12 +3816,12 @@ static void PostboxPollAttached(void* MailboxProcess)
         St.PsLoadedModuleList = PostboxStatePtr->Caches.PsLoadedModuleList;
         St.ApcNeutralized = PostboxStatePtr->NmiSanitize.ApcNeutralized;
         St.ThreadStartSpoofed = PostboxStatePtr->NmiSanitize.ThreadStartSpoofed;
-        St.DpcDeferredRoutine = PostboxStatePtr->Dpc
-            ? (uint64_t) (uintptr_t) PostboxStatePtr->Dpc->DeferredRoutine : 0;
-        St.DpcDeferredContext = PostboxStatePtr->Dpc
-            ? (uint64_t) (uintptr_t) PostboxStatePtr->Dpc->DeferredContext : 0;
-        St.DpcEntry = PostboxStatePtr->WorkCtx
-            ? (uint64_t) (uintptr_t) PostboxStatePtr->WorkCtx->QueueWork.WorkerRoutine : 0;
+        St.DpcDeferredRoutine = (uint64_t) (uintptr_t)
+            PostboxCtx(PostboxStatePtr)->Dpc.DeferredRoutine;
+        St.DpcDeferredContext = (uint64_t) (uintptr_t)
+            PostboxCtx(PostboxStatePtr)->Dpc.DeferredContext;
+        St.DpcEntry = (uint64_t) (uintptr_t)
+            PostboxCtx(PostboxStatePtr)->QueueWork.WorkerRoutine;
         __builtin_memcpy(Stage, &St, sizeof(St));
         pb::SealResponseBody(Stage, sizeof(St),
                              KeyGuard.Keys, PostboxStatePtr->SessionId,
@@ -3979,7 +3970,7 @@ static void PostboxPoll()
 
     // The EPROCESS reference and create-time check were done once in PostboxStart.
     // The pointer lives in the KFWk block, not the state page.
-    void* Process = PostboxStatePtr->WorkCtx ? PostboxStatePtr->WorkCtx->Process : nullptr;
+    void* Process = PostboxCtx(PostboxStatePtr) ? PostboxCtx(PostboxStatePtr)->Process : nullptr;
     if (!Process)
     {
         PostboxDeadTick();
@@ -4039,7 +4030,7 @@ bool PostboxStart(const PostboxConfig* Config)
     g_MmFreeIndependentPages_Raw = (address) Config->MmFreeIndependentPages;
 
     PostboxStatePtr = (PostboxState*) ((FnMmAllocateIndependentPages)
-        g_MmAllocateIndependentPages_Raw)(0x1000, 0xFFFFFFFF, 0, 0);
+        g_MmAllocateIndependentPages_Raw)(0x2000, 0xFFFFFFFF, 0, 0);
     if (!PostboxStatePtr)
     {
         g_MmAllocateIndependentPages_Raw = 0;
@@ -4048,16 +4039,16 @@ bool PostboxStart(const PostboxConfig* Config)
         return false;
     }
     if (!((FnMmSetPageProtection) g_MmSetPageProtection_Raw)(
-            PostboxStatePtr, 0x1000, 0x04 /* PAGE_READWRITE */))
+            PostboxStatePtr, 0x2000, 0x04 /* PAGE_READWRITE */))
     {
-        ((FnMmFreeIndependentPages) g_MmFreeIndependentPages_Raw)(PostboxStatePtr, 0x1000);
+        ((FnMmFreeIndependentPages) g_MmFreeIndependentPages_Raw)(PostboxStatePtr, 0x2000);
         PostboxStatePtr = nullptr;
         g_MmAllocateIndependentPages_Raw = 0;
         g_MmSetPageProtection_Raw = 0;
         g_MmFreeIndependentPages_Raw = 0;
         return false;
     }
-    PostboxWipe(PostboxStatePtr, 0x1000);
+    PostboxWipe(PostboxStatePtr, 0x2000);
     // C-01: move the pre-protection ntoskrnl/PTE/Pfn caches into the state page
     // and clear their .data slots before any later lookup runs.
     MemAdoptCaches(&PostboxStatePtr->Caches);
@@ -4293,25 +4284,13 @@ bool PostboxStart(const PostboxConfig* Config)
     // the pb_nmi self-test, then the Windows IDT is restored in the same work item.
 #endif
 
-    // Detached work-item context: a normal nonpaged pool block, not the state
-    // page. The state page keeps only a data pointer to it.
+    // The KFWk context is the second page of the state allocation. There is no
+    // separate pool block and no state-page pointer: PostboxCtx(State) derives
+    // it at State+0x1000.
     {
-        auto* Ctx = (PostboxWorkContext*) ((FnExAllocatePoolWithTag)
-            g_ExAllocatePoolWithTag)(0x200 /* NonPagedPoolNx */,
-                                     sizeof(PostboxWorkContext), 'KFWk');
-        if (!Ctx)
-        {
-            print(ERROR("Postbox: work context allocation failed"));
-            PostboxFreeStage();
-            PostboxReleaseProcess();
-            PostboxFreeStatePage();
-            return false;
-        }
+        auto* Ctx = PostboxCtx(PostboxStatePtr);
         __builtin_memset(Ctx, 0, sizeof(*Ctx));
         Ctx->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
-        // #8: relocate the process/stage/import-base anchors out of the state
-        // page. The block is the live object graph root; the state page keeps
-        // only WorkCtx.
         Ctx->Process = PostboxStatePtr->Process;
         Ctx->Stage = PostboxStatePtr->Stage;
         Ctx->StageIndependent = PostboxStatePtr->StageIndependent ? 1 : 0;
@@ -4319,20 +4298,13 @@ bool PostboxStart(const PostboxConfig* Config)
         PostboxStatePtr->Process = nullptr;
         PostboxStatePtr->Stage = nullptr;
         PostboxStatePtr->StageIndependent = false;
-        // Publish WorkCtx before clearing the early import base; PostboxImportBase
-        // then resolves through the block.
-        PostboxStatePtr->WorkCtx = Ctx;
         PostboxStatePtr->ImportBase = 0;
-        // The timer/DPC now live in the same KFWk block, so the timer table
-        // points at pool, not at the unbacked state page. No new tag/block.
-        PostboxStatePtr->Timer = &Ctx->Timer;
-        PostboxStatePtr->Dpc = &Ctx->Dpc;
     }
 
-    PostboxInitializeTimer(PostboxStatePtr->Timer, 0);   // NotificationTimer
+    PostboxInitializeTimer(&PostboxCtx(PostboxStatePtr)->Timer, 0);   // NotificationTimer
     // PostboxInstallDpcSpoof replaces these fields with the real nt DPC
-    // function and the pool context after it finds them.
-    PostboxInitializeDpc(PostboxStatePtr->Dpc, nullptr, nullptr);
+    // function and the context after it finds them.
+    PostboxInitializeDpc(&PostboxCtx(PostboxStatePtr)->Dpc, nullptr, nullptr);
 #if defined(STACK_SPOOF) && defined(NMI_SANITIZE)
     // Must run after KeInitializeDpc: that call overwrites DeferredRoutine and
     // DeferredContext. The install only rewrites those two fields; the timer is
@@ -4426,7 +4398,7 @@ void PostboxStop()
         // before releasing the state page.
         if (PostboxStatePtr)
         {
-            PostboxCancelTimer(PostboxStatePtr->Timer);
+            PostboxCancelTimer(&PostboxCtx(PostboxStatePtr)->Timer);
             PostboxFlushQueuedDpcs();
         }
         PostboxReleaseProcess();
@@ -4457,7 +4429,7 @@ void PostboxStop()
     }
 
     // Quiesced: cancel/flush again to cover the re-arm window, then release.
-    PostboxCancelTimer(PostboxStatePtr->Timer);
+    PostboxCancelTimer(&PostboxCtx(PostboxStatePtr)->Timer);
     PostboxFlushQueuedDpcs();
     PostboxFreeStage();
     PostboxReleaseProcess();
@@ -4535,8 +4507,8 @@ bool VerifyPostboxStateWipe()
     }
 
     if (!PostboxStatePtr->SessionId || !PostboxStatePtr->MailboxVa ||
-        !PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->Stage ||
-        !PostboxStatePtr->WorkCtx->Process)
+        !PostboxCtx(PostboxStatePtr) || !PostboxCtx(PostboxStatePtr)->Stage ||
+        !PostboxCtx(PostboxStatePtr)->Process)
     {
         print(ERROR("VerifyPostboxStateWipe: start state incomplete"));
         Ok = false;
@@ -4549,7 +4521,7 @@ bool VerifyPostboxStateWipe()
         print(ERROR("VerifyPostboxStateWipe: state-page anchors still set"));
         Ok = false;
     }
-    if (!PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->ImportBase)
+    if (!PostboxCtx(PostboxStatePtr) || !PostboxCtx(PostboxStatePtr)->ImportBase)
     {
         print(ERROR("VerifyPostboxStateWipe: import base missing from KFWk"));
         Ok = false;
@@ -4904,12 +4876,12 @@ bool VerifyPostboxStage()
     }
 
     bool Ok = true;
-    if (!PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->Stage)
+    if (!PostboxCtx(PostboxStatePtr) || !PostboxCtx(PostboxStatePtr)->Stage)
     {
         print(ERROR("VerifyPostboxStage: stage is null"));
         Ok = false;
     }
-    if (!PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->StageIndependent)
+    if (!PostboxCtx(PostboxStatePtr) || !PostboxCtx(PostboxStatePtr)->StageIndependent)
     {
         print(ERROR("VerifyPostboxStage: stage is not an independent allocation"));
         Ok = false;
