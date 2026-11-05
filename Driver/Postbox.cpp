@@ -48,6 +48,24 @@ struct PostboxWork
 };
 static_assert(sizeof(PostboxWork) == 0x20, "WORK_QUEUE_ITEM layout changed");
 
+// Exact-entry event-thread start context for nt!KiUmsRestoreUch. The function
+// copies Copy[0..1] to the thread InitialStack (count bytes, backwards),
+// switches RSP to InitialStack-0x110, and jumps to Target. Copy[1] is the
+// PsTerminateSystemThread return address consumed by the reaper's tail jump.
+struct PostboxStartSwitch
+{
+    uint64_t Copy[2];                   // 0x00
+    uint8_t Pad0[0x10];                 // 0x10
+    void* Source;                       // 0x20: &Copy[2] (reads Copy[1], Copy[0])
+    uint8_t Pad1[0x8];                  // 0x28
+    uint64_t Count;                     // 0x30: 16
+    uint64_t Target;                    // 0x38: PostboxEventStackEntry
+};
+static_assert(sizeof(PostboxStartSwitch) == 0x40, "start switch layout changed");
+static_assert(offsetof(PostboxStartSwitch, Source) == 0x20, "start switch source moved");
+static_assert(offsetof(PostboxStartSwitch, Count) == 0x30, "start switch count moved");
+static_assert(offsetof(PostboxStartSwitch, Target) == 0x38, "start switch target moved");
+
 // T0+: detached work-item context. The WORK_QUEUE_ITEM lives in a normal
 // nonpaged pool block, not the state page. The DPC routine is the real nt
 // PfSnPowerBoostDpc, which queues the item at DeferredContext+0x88; the item's
@@ -63,7 +81,8 @@ struct PostboxWorkContext
     void* Event;                        // 0x28: referenced client KEVENT
     uint64_t EventThread;               // 0x30: event thread active
     uint64_t EventEntry;                // 0x38: mapped event-thread entry
-    uint8_t Pad0[0x48];                 // 0x40..0x87
+    PostboxStartSwitch StartSwitch;     // 0x40: exact-entry start context
+    uint64_t EventIsClient;             // 0x80: Event must be dereferenced
     PostboxWork QueueWork;              // 0x88: item queued by PfSnPowerBoostDpc
     PostboxTimer Timer;                 // 0xA8: KTIMER, same pool block
     PostboxDpc Dpc;                     // 0xE8: KDPC, same pool block
@@ -155,6 +174,7 @@ static address g_ObReferenceObjectByHandle_Raw = 0;
 static address g_PsCreateSystemThreadEvent_Raw = 0;
 static address g_ZwCloseEvent_Raw = 0;
 static address g_ExEventObjectType_Raw = 0;
+static address g_PsTerminateSystemThread_Raw = 0;
 static address g_PsGetProcessCreateTimeQuadPart_Raw = 0;
 static address g_PsGetCurrentProcess_Raw = 0;
 static address g_ExAllocatePoolWithTag_Raw = 0;
@@ -251,6 +271,7 @@ struct PostboxImports
     uint32_t PsCreateSystemThreadEvent;
     uint32_t ZwCloseEvent;
     uint32_t ExEventObjectType;
+    uint32_t PsTerminateSystemThread;
 };
 
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
@@ -406,7 +427,7 @@ struct PostboxState
     // state-page offsets, including E3 at 0x308.
     uint32_t ImportsPad0;
     uint64_t ImportBase;
-    uint8_t ImportsPad1[0x3C];   // keeps E3 at 0x308 after the event imports
+    uint8_t ImportsPad1[0x38];   // keeps E3 at 0x308 after the event imports
     // Loader allocation passed to the reaper. Kept in the state page, not .data,
     // so the image base/size do not reappear in the resident image during stop.
     uint64_t ReaperBase;
@@ -519,6 +540,7 @@ static address PostboxImportFrom(const PostboxState* S, uint32_t Rva)
 #define g_PsCreateSystemThreadEvent (PostboxImport(PostboxStatePtr->Imports.PsCreateSystemThreadEvent))
 #define g_ZwCloseEvent (PostboxImport(PostboxStatePtr->Imports.ZwCloseEvent))
 #define g_ExEventObjectType (PostboxImport(PostboxStatePtr->Imports.ExEventObjectType))
+#define g_PsTerminateSystemThread (PostboxImport(PostboxStatePtr->Imports.PsTerminateSystemThread))
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
 #define g_PsCreateSystemThread (PostboxImport(PostboxStatePtr->Imports.PsCreateSystemThread))
 #define g_ZwClose (PostboxImport(PostboxStatePtr->Imports.ZwClose))
@@ -1670,6 +1692,131 @@ static uint64_t PostboxNmiFindDpcQueueFunction(address Nt, uint64_t NtSize,
     }
     return 0;
 }
+
+// Exact .pdata BeginAddress check for the UMS stack-restore thunk.
+static bool PostboxNtExactEntry(address Nt, uint64_t NtSize, uint64_t Address)
+{
+    if (!Nt || !NtSize || Address < Nt || Address >= Nt + NtSize) return false;
+    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
+    if (Dos->e_magic != 0x5A4D) return false;
+    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
+        ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+    if (Nth->Signature != 0x00004550) return false;
+    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
+    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
+        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
+        return false;
+    const auto* Entries = (const PostboxRuntimeFunction*)
+        ((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress);
+    const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    const uint32_t Want = (uint32_t) (Address - (uint64_t) (uintptr_t) Nt);
+    uint32_t Lo = 0, Hi = Count;
+    while (Lo < Hi)
+    {
+        const uint32_t Mid = Lo + (Hi - Lo) / 2;
+        if (Entries[Mid].BeginAddress < Want) Lo = Mid + 1;
+        else Hi = Mid;
+    }
+    return Lo < Count && Entries[Lo].BeginAddress == Want;
+}
+
+// Exact-entry event-thread start dispatcher: nt!KiUmsRestoreUch. It restores a
+// UMS frame onto the thread InitialStack, sets RSP to InitialStack-0x110,
+// restores RCX from [context], and jumps to [context+0x38]. That bypasses KCFG
+// for the mapped target; the StartRoutine itself is the exact nt entry.
+static uint64_t PostboxNmiFindUmsRestore(address Nt, uint64_t NtSize)
+{
+    static const uint8_t Pattern[] = {
+        0xFA, 0x65, 0x48, 0x8B, 0x14, 0x25, 0x88, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0x7A, 0x28, 0x48, 0x8D, 0xAF, 0xF0, 0xFE, 0xFF,
+        0xFF, 0x48, 0x83, 0xEF, 0x08, 0x48, 0x8B, 0x71, 0x20, 0x48,
+        0x83, 0xEE, 0x08, 0x48, 0x8B, 0xD1, 0x48, 0x8B, 0x49, 0x30,
+        0x48, 0xC1, 0xE9, 0x03, 0xFD, 0xF3, 0x48, 0xA5, 0xFC, 0x48,
+        0x8D, 0x67, 0x08, 0x48, 0x8B, 0xCA, 0x48, 0x8B, 0x51, 0x38,
+        0xFF, 0xE2
+    };
+    if (!Nt || !NtSize) return 0;
+    PostboxNmiSection Sections[16] = {};
+    const uint32_t Count = PostboxNmiExecSections(Nt, NtSize, Sections, 16);
+    for (uint32_t i = 0; i < Count; ++i)
+    {
+        const uint8_t* P = (const uint8_t*) (uintptr_t) Sections[i].Va;
+        for (uint64_t j = 0; j + sizeof(Pattern) <= Sections[i].Size; ++j)
+        {
+            bool Match = true;
+            for (uint32_t k = 0; k < sizeof(Pattern); ++k)
+                if (P[j + k] != Pattern[k]) { Match = false; break; }
+            if (!Match) continue;
+            const uint64_t Func = Sections[i].Va + j;
+            if (PostboxNtExactEntry(Nt, NtSize, Func)) return Func;
+        }
+    }
+    return 0;
+}
+
+// First .pdata function whose entire body is one byte, 0xC3 (`ret`). The
+// exact-entry terminal chain uses this real nt entry as the one-qword step
+// between MmFreeIndependentPages and PsTerminateSystemThread: MmFree returns
+// to the thunk with RSP 0 mod 16, the thunk pops PsTerminate with RSP 8 mod 16.
+// A one-byte function has no prologue/unwind state to disturb that frame.
+static uint64_t PostboxNmiFindRetThunk(address Nt, uint64_t NtSize)
+{
+    if (!Nt || !NtSize) return 0;
+    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
+    if (Dos->e_magic != 0x5A4D) return 0;
+    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
+        ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+    if (Nth->Signature != 0x00004550) return 0;
+    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
+    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
+        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
+        return 0;
+    const auto* Entries = (const PostboxRuntimeFunction*)
+        ((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress);
+    const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    for (uint32_t i = 0; i < Count; ++i)
+    {
+        const uint32_t Begin = Entries[i].BeginAddress;
+        const uint32_t End = Entries[i].EndAddress;
+        if (End <= Begin || End - Begin != 1 || Begin >= NtSize) continue;
+        const uint8_t* P = (const uint8_t*) (uintptr_t) Nt + Begin;
+        if (P[0] == 0xC3) return (uint64_t) (uintptr_t) Nt + Begin;
+    }
+    return 0;
+}
+
+// First .pdata function whose body is exactly `add rsp,0x28; ret` (48 83 C4 28
+// C3). MmFreeIndependentPages spills RBX into the ABI shadow space at [rsp+8],
+// so the event terminal chain enters the skip thunk with RSP = terminal-0x20;
+// the add steps over the 0x28-byte shadow frame, then ret pops the exact-entry
+// ret thunk and PsTerminateSystemThread with 8-mod-16 alignment at each entry.
+static uint64_t PostboxNmiFindSkipThunk(address Nt, uint64_t NtSize)
+{
+    if (!Nt || !NtSize) return 0;
+    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
+    if (Dos->e_magic != 0x5A4D) return 0;
+    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
+        ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+    if (Nth->Signature != 0x00004550) return 0;
+    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
+    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
+        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
+        return 0;
+    const auto* Entries = (const PostboxRuntimeFunction*)
+        ((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress);
+    const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    for (uint32_t i = 0; i < Count; ++i)
+    {
+        const uint32_t Begin = Entries[i].BeginAddress;
+        const uint32_t End = Entries[i].EndAddress;
+        if (End <= Begin || End - Begin < 5 || Begin + 5 > NtSize) continue;
+        const uint8_t* P = (const uint8_t*) (uintptr_t) Nt + Begin;
+        if (P[0] == 0x48 && P[1] == 0x83 && P[2] == 0xC4 &&
+            P[3] == 0x28 && P[4] == 0xC3)
+            return (uint64_t) (uintptr_t) Nt + Begin;
+    }
+    return 0;
+}
 #endif
 
 // Redirect a mapped interrupted RIP to an nt ret gadget. The original RIP is
@@ -2275,9 +2422,9 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     // anti-static-scan, not secrecy: decoded into stack buffers and wiped after the
     // resolve. The resolved pointers remain in .data.
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
-    constexpr uint32_t ImportCount = 30;
+    constexpr uint32_t ImportCount = 31;
 #else
-    constexpr uint32_t ImportCount = 27;
+    constexpr uint32_t ImportCount = 28;
 #endif
     // Non-const so the table can be wiped in place after the resolve. Keeping
     // it in .data avoids the read-only .rdata TLB problem that blocked the
@@ -2317,6 +2464,7 @@ static bool PostboxResolve(address* IpiGenericCallOut)
         EncodeName("PsCreateSystemThread"),
         EncodeName("ZwClose"),
         EncodeName("ExEventObjectType"),
+        EncodeName("PsTerminateSystemThread"),
     };
     static_assert(sizeof(EncodedNames) / sizeof(EncodedNames[0]) == ImportCount,
                   "import name table changed");
@@ -2374,13 +2522,18 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     g_KeLeaveCriticalRegion_Raw = Functions[18];
     g_KeQueryInterruptTime_Raw = Functions[19];
 #endif
-    g_KeStackAttachProcess_Raw = Functions[ImportCount - 7];
-    g_KeUnstackDetachProcess_Raw = Functions[ImportCount - 6];
-    g_KeWaitForSingleObject_Raw = Functions[ImportCount - 5];
-    g_ObReferenceObjectByHandle_Raw = Functions[ImportCount - 4];
-    g_PsCreateSystemThreadEvent_Raw = Functions[ImportCount - 3];
-    g_ZwCloseEvent_Raw = Functions[ImportCount - 2];
-    g_ExEventObjectType_Raw = Functions[ImportCount - 1];
+    g_KeStackAttachProcess_Raw = Functions[ImportCount - 8];
+    g_KeUnstackDetachProcess_Raw = Functions[ImportCount - 7];
+    g_KeWaitForSingleObject_Raw = Functions[ImportCount - 6];
+    g_ObReferenceObjectByHandle_Raw = Functions[ImportCount - 5];
+    g_PsCreateSystemThreadEvent_Raw = Functions[ImportCount - 4];
+    g_ZwCloseEvent_Raw = Functions[ImportCount - 3];
+    g_ExEventObjectType_Raw = Functions[ImportCount - 2];
+    g_PsTerminateSystemThread_Raw = Functions[ImportCount - 1];
+#ifdef POSTBOX_EVENT_START
+    print(INFO("Postbox: resolved PsTerminate raw %p at %p"),
+          (void*) g_PsTerminateSystemThread_Raw, &g_PsTerminateSystemThread_Raw);
+#endif
 
     for (uint32_t i = 0; i < ImportCount; ++i)
     {
@@ -2411,6 +2564,13 @@ static bool PostboxResolve(address* IpiGenericCallOut)
         volatile char* p = EncodedNames[i].Bytes;
         for (uint32_t j = 0; j < sizeof(EncodedNames[i].Bytes); ++j) p[j] = 0;
     }
+#ifdef POSTBOX_EVENT_START
+    // Debug/robustness: re-assert the new raw after the encoded-name wipe and
+    // print both the value and the image .data address.
+    g_PsTerminateSystemThread_Raw = Functions[ImportCount - 1];
+    print(INFO("Postbox: post-wipe PsTerminate raw %p at %p"),
+          (void*) g_PsTerminateSystemThread_Raw, &g_PsTerminateSystemThread_Raw);
+#endif
 
     PostboxResolved = true;
     return true;
@@ -2424,6 +2584,10 @@ static bool PostboxResolve(address* IpiGenericCallOut)
 #ifdef STACK_SPOOF
 extern "C" uint64_t g_PostboxPopRspRet = 0;
 extern "C" uint64_t g_PostboxPopRspRetSkip = 0;
+// Exact-entry nt `add rsp,0x28; ret` thunk. The event reaper plants it below
+// the thread's terminal copy so MmFreeIndependentPages' shadow-space spill
+// cannot overwrite the PsTerminateSystemThread return slot.
+extern "C" uint64_t g_PostboxTerminalSkip = 0;
 extern "C" uint64_t g_PostboxLastGadget = 0;
 extern "C" uint64_t g_PostboxLastRealRsp = 0;
 extern "C" uint64_t g_PostboxLastFakeTop = 0;
@@ -3034,7 +3198,8 @@ static bool PostboxArm(uint32_t PeriodMs, uint32_t ToleranceMs)
 static void PostboxIdleTick()
 {
     if (PostboxStatePtr && PostboxCtx(PostboxStatePtr) &&
-        PostboxCtx(PostboxStatePtr)->Event)
+        (PostboxCtx(PostboxStatePtr)->Event ||
+         PostboxCtx(PostboxStatePtr)->EventThread))
         return;
 #ifdef NMI_SANITIZE
     // The NMI monitor runs on this worker. The 4 ms cadence is only needed while
@@ -3063,12 +3228,54 @@ static void PostboxIdleTick()
     }
 }
 
+// The state page holds the derived key schedule masked. Unmask only for the
+// individual crypto call, then immediately re-mask; the stack copy is wiped
+// when the poll returns. This keeps the resident and idle stack copies masked.
+struct PostboxKeyGuard
+{
+    pb::PostboxKeys Keys;
+    bool Plain = false;
+
+    PostboxKeyGuard()
+    {
+        __builtin_memcpy(&Keys, &PostboxStatePtr->Keys, sizeof(Keys));
+    }
+    pb::PostboxKeys& Unmask()
+    {
+        if (!Plain)
+        {
+            pb::MaskPostboxKeys(&Keys, PostboxStatePtr->SessionId);
+            Plain = true;
+        }
+        return Keys;
+    }
+    void Mask()
+    {
+        if (Plain)
+        {
+            pb::MaskPostboxKeys(&Keys, PostboxStatePtr->SessionId);
+            Plain = false;
+        }
+    }
+    ~PostboxKeyGuard() { pb::WipePostboxKeys(&Keys); }
+};
+
+struct PostboxKeyUse
+{
+    PostboxKeyGuard& Guard;
+    pb::PostboxKeys& Keys;
+    explicit PostboxKeyUse(PostboxKeyGuard& guard)
+        : Guard(guard), Keys(guard.Unmask()) {}
+    ~PostboxKeyUse() { Guard.Mask(); }
+};
+
 // Authenticated response: seal the whole 0x48 control block, copy the body to
-// the caller-owned BufferVa, then publish the control block last.
+// the caller-owned BufferVa, then publish the control block last. The key is
+// unmasked only for header/MAC sealing, then re-masked before the copies.
 static bool PostboxRespond(uint64_t MailboxVa, uint64_t BodyVa, void* MailboxProcess,
                            uint32_t Seq, uint64_t Nonce, uint32_t RequestOp,
                            int32_t Status, const uint8_t* Body, uint32_t BodyLen,
-                           const pb::PostboxKeys& Keys)
+                           PostboxKeyGuard& Guard)
 {
     PostboxHeader Resp{};
     Resp.Seq = Seq;
@@ -3082,12 +3289,15 @@ static bool PostboxRespond(uint64_t MailboxVa, uint64_t BodyVa, void* MailboxPro
     Resp.SessionId = PostboxStatePtr->SessionId;
     Resp.BufferVa = BodyVa;
 
-    pb::SealRequestHeader(reinterpret_cast<uint8_t*>(&Resp), Keys,
-                          PostboxStatePtr->SessionId, Nonce);
     uint8_t Tag[16];
-    pb::MacResponseTag(Tag, Keys, PostboxStatePtr->SessionId, Seq, Seq,
-                       Status, Nonce, RequestOp,
-                       reinterpret_cast<const uint8_t*>(&Resp), Body, BodyLen);
+    {
+        PostboxKeyUse Use(Guard);
+        pb::SealRequestHeader(reinterpret_cast<uint8_t*>(&Resp), Use.Keys,
+                              PostboxStatePtr->SessionId, Nonce);
+        pb::MacResponseTag(Tag, Use.Keys, PostboxStatePtr->SessionId, Seq, Seq,
+                           Status, Nonce, RequestOp,
+                           reinterpret_cast<const uint8_t*>(&Resp), Body, BodyLen);
+    }
     __builtin_memcpy(Resp.Mac, Tag, sizeof(Tag));
 
     if (BodyLen != 0 &&
@@ -3460,6 +3670,7 @@ static void PostboxPollSpoof()
 }
 
 extern "C" void PostboxEventThreadEntry();
+extern "C" void PostboxEventStackEntry();
 
 extern "C" void PostboxEventLoop()
 {
@@ -3479,9 +3690,22 @@ extern "C" void PostboxEventLoop()
         if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE)) break;
         _LARGE_INTEGER Timeout{};
         Timeout.QuadPart = -10000000;
-        const int32_t Wait = PostboxWaitEvent(Ctx->Event, &Timeout);
-        if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE)) break;
-        if (Wait == 0x00000102)
+        bool TimedOut = false;
+        if (Ctx->Event)
+        {
+            const int32_t Wait = PostboxWaitEvent(Ctx->Event, &Timeout);
+            if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE)) break;
+            TimedOut = (Wait == 0x00000102);
+        }
+        else
+        {
+            // Event-at-start: no client event yet. Sleep 1 s and poll the
+            // mailbox; the first ping adopts the client event below.
+            PostboxDelayExecutionThread(0, 0, &Timeout);
+            if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE)) break;
+            TimedOut = true;
+        }
+        if (TimedOut)
         {
             if (++Idle >= 60)
             {
@@ -3507,16 +3731,16 @@ extern "C" void PostboxEventLoop()
         }
     }
     Ctx->EventThread = 0;
-    if (Ctx->Event)
-    {
+    if (Ctx->EventIsClient && Ctx->Event)
         PostboxDereferenceObject(Ctx->Event);
-        Ctx->Event = nullptr;
-    }
+    Ctx->Event = nullptr;
+    Ctx->EventIsClient = 0;
 #ifdef STACK_SPOOF
     g_PostboxApiShadow = 0;
 #endif
 }
 
+#ifndef POSTBOX_EVENT_START
 static bool PostboxStartEventThread(void* UserHandle)
 {
     PostboxState* S = PostboxStatePtr;
@@ -3532,6 +3756,7 @@ static bool PostboxStartEventThread(void* UserHandle)
     // first request can still queue a work item after this call, and that item
     // must enter PostboxWorkEntry, not the event loop.
     Ctx->Event = Event;
+    Ctx->EventIsClient = 1;
     Ctx->EventEntry = (uint64_t) (uintptr_t) &PostboxEventThreadEntry;
     void* Thread = nullptr;
     if (PostboxCreateEventThread(&Thread, (void*) (uintptr_t) S->WorkJump,
@@ -3540,6 +3765,7 @@ static bool PostboxStartEventThread(void* UserHandle)
     {
         Ctx->EventEntry = 0;
         Ctx->Event = nullptr;
+        Ctx->EventIsClient = 0;
         PostboxDereferenceObject(Event);
         return false;
     }
@@ -3549,6 +3775,121 @@ static bool PostboxStartEventThread(void* UserHandle)
     PostboxCancelTimer(&Ctx->Timer);
     return true;
 }
+#else
+// Event-at-start: the thread is already running. The first ping only adopts the
+// client event handle; it does not create a second thread.
+static bool PostboxAdoptEvent(void* UserHandle)
+{
+    PostboxState* S = PostboxStatePtr;
+    PostboxWorkContext* Ctx = PostboxCtx(S);
+    if (!S || !Ctx || !UserHandle) return false;
+    if (Ctx->Event) return true;
+
+    void* Event = nullptr;
+    if (PostboxReferenceEvent(UserHandle, &Event) < 0 || !Event) return false;
+    Ctx->Event = Event;
+    Ctx->EventIsClient = 1;
+    return true;
+}
+
+static bool PostboxStartEventAtStart()
+{
+    PostboxState* S = PostboxStatePtr;
+    PostboxWorkContext* Ctx = PostboxCtx(S);
+    if (!S || !Ctx) return false;
+
+    // This path never queues a work item, so do not leave the mapped
+    // PostboxWorkEntry target resident in the context (event mode keeps Entry 0).
+    Ctx->Entry = 0;
+
+    uint64_t Nt = S->NmiSanitize.NtBase;
+    uint64_t NtSize = S->NmiSanitize.NtSize;
+    if (!Nt) Nt = (uint64_t) (uintptr_t) GetNtoskrnl();
+    if (Nt && !NtSize)
+    {
+        const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
+        if (Dos->e_magic == 0x5A4D)
+        {
+            const auto* Nth = (const _IMAGE_NT_HEADERS64*)
+                ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+            if (Nth->Signature == 0x00004550)
+                NtSize = Nth->OptionalHeader.SizeOfImage;
+        }
+        S->NmiSanitize.NtBase = Nt;
+        S->NmiSanitize.NtSize = NtSize;
+    }
+    const uint64_t Ums = PostboxNmiFindUmsRestore(Nt, NtSize);
+    if (!Ums)
+    {
+        PostboxStartFailure = 46;
+        print(ERROR("Postbox: no exact-entry UMS restore thunk"));
+        return false;
+    }
+    // PostboxStart moves every resolved import into the state RVA table and
+    // zeroes the raw .data slots before this point. Read the state import, not
+    // g_PsTerminateSystemThread_Raw (which is intentionally zero now).
+    const address Term = g_PsTerminateSystemThread;
+#ifdef POSTBOX_EVENT_START
+    print(INFO("Postbox: event start PsTerminate %p (state rva 0x%x)"),
+          (void*) (uintptr_t) Term,
+          PostboxStatePtr->Imports.PsTerminateSystemThread);
+#endif
+    if (!Term)
+    {
+        PostboxStartFailure = 47;
+        print(ERROR("Postbox: PsTerminateSystemThread unavailable"));
+        return false;
+    }
+    const uint64_t RetThunk = PostboxNmiFindRetThunk(Nt, NtSize);
+    if (!RetThunk)
+    {
+        PostboxStartFailure = 49;
+        print(ERROR("Postbox: no exact-entry nt ret thunk"));
+        return false;
+    }
+    const uint64_t SkipThunk = PostboxNmiFindSkipThunk(Nt, NtSize);
+    if (!SkipThunk)
+    {
+        PostboxStartFailure = 50;
+        print(ERROR("Postbox: no exact-entry nt skip thunk"));
+        return false;
+    }
+    g_PostboxTerminalSkip = SkipThunk;
+
+    // Count=32 copies four qwords backwards into the thread InitialStack.
+    // In ascending stack order these are:
+    //   [rsp]    = EventThread (unused)
+    //   [rsp+8]  = EventEntry  = exact-entry nt ret thunk
+    //   [rsp+16] = Copy[0]     = PsTerminateSystemThread
+    //   [rsp+24] = Copy[1]
+    // PostboxEventStackEntry shifts up 8 so the event loop runs at the normal
+    // start ABI. PostboxEventReaperEntry is entered at RSP 8 mod 16 and enters
+    // MmFreeIndependentPages with RSP = slot-0x20, so MmFree's 0x20-byte shadow
+    // spill only touches EventThread/Copy[1]. The skip thunk adds 0x28, pops the
+    // exact-entry ret thunk, which pops PsTerminateSystemThread; every entry is
+    // 8 mod 16 and no terminal slot sits in MmFree's shadow space.
+    Ctx->EventThread = 0;
+    Ctx->EventEntry = RetThunk;
+    Ctx->StartSwitch.Copy[0] = (uint64_t) (uintptr_t) Term;
+    Ctx->StartSwitch.Copy[1] = 0;
+    Ctx->StartSwitch.Source = (void*) &Ctx->StartSwitch.Copy[2];
+    Ctx->StartSwitch.Count = 32;
+    Ctx->StartSwitch.Target = (uint64_t) (uintptr_t) &PostboxEventStackEntry;
+    Ctx->Event = nullptr;
+    Ctx->EventIsClient = 0;
+
+    void* Thread = nullptr;
+    if (PostboxCreateEventThread(&Thread, (void*) (uintptr_t) Ums,
+                                 &Ctx->StartSwitch) < 0 ||
+        !Thread)
+    {
+        PostboxStartFailure = 48;
+        return false;
+    }
+    PostboxCloseEventThread(Thread);
+    return true;
+}
+#endif
 
 extern "C" void PostboxWorkRoutine(void*)
 {
@@ -3621,22 +3962,6 @@ extern "C" void PostboxWorkRoutine(void*)
 #endif
 }
 
-// The state page holds the derived key schedule masked. Unmask a worker-stack
-// copy for the duration of the poll and wipe it before returning; no other path
-// reads plaintext keys while the channel is live.
-struct PostboxKeyGuard
-{
-    pb::PostboxKeys Keys;
-
-    PostboxKeyGuard()
-    {
-        __builtin_memcpy(&Keys, &PostboxStatePtr->Keys, sizeof(Keys));
-        pb::MaskPostboxKeys(&Keys, PostboxStatePtr->SessionId);
-    }
-
-    ~PostboxKeyGuard() { pb::WipePostboxKeys(&Keys); }
-};
-
 // The poll body. The caller has already attached the worker to MailboxProcess and
 // holds its reference; this routine must not dereference it.
 static void PostboxPollAttached(void* MailboxProcess)
@@ -3665,17 +3990,26 @@ static void PostboxPollAttached(void* MailboxProcess)
     // be read before decryption. Try the expected request nonce first; a
     // same-Seq idle response is opened with the last nonce below.
     PostboxHeader Plain = Sealed;
-    bool Candidate = pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Plain),
-                                           KeyGuard.Keys,
-                                           PostboxStatePtr->SessionId,
-                                           PostboxStatePtr->LastNonce + 1);
+    bool Candidate;
+    {
+        PostboxKeyUse Use(KeyGuard);
+        Candidate = pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Plain),
+                                          Use.Keys,
+                                          PostboxStatePtr->SessionId,
+                                          PostboxStatePtr->LastNonce + 1);
+    }
     if (!Candidate)
     {
         PostboxHeader Idle = Sealed;
-        if (pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Idle),
-                                  KeyGuard.Keys,
-                                  PostboxStatePtr->SessionId,
-                                  PostboxStatePtr->LastNonce) &&
+        bool IdleOpened;
+        {
+            PostboxKeyUse Use(KeyGuard);
+            IdleOpened = pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Idle),
+                                               Use.Keys,
+                                               PostboxStatePtr->SessionId,
+                                               PostboxStatePtr->LastNonce);
+        }
+        if (IdleOpened &&
             Idle.SessionId == PostboxStatePtr->SessionId &&
             Idle.Seq == PostboxStatePtr->LastSeq &&
             Idle.Nonce == PostboxStatePtr->LastNonce &&
@@ -3790,8 +4124,11 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
 
     uint8_t Tag[16];
-    pb::MacRequestTag(Tag, KeyGuard.Keys, PostboxStatePtr->SessionId, Seq, Nonce, Op,
-                      reinterpret_cast<const uint8_t*>(&Sealed), Stage, BodyLen);
+    {
+        PostboxKeyUse Use(KeyGuard);
+        pb::MacRequestTag(Tag, Use.Keys, PostboxStatePtr->SessionId, Seq, Nonce, Op,
+                          reinterpret_cast<const uint8_t*>(&Sealed), Stage, BodyLen);
+    }
     if (!pb::Mac128Equal(Tag, Sealed.Mac))
     {
         if (PostboxStatePtr->AuthFailures != 0xFFFFFFFFu) ++PostboxStatePtr->AuthFailures;
@@ -3822,7 +4159,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     // thread and enter the work entry with no valid target.
     {
         PostboxWorkContext* const Ctx = PostboxCtx(PostboxStatePtr);
-        const bool EventActive = Ctx && Ctx->Event;
+        const bool EventActive = Ctx && (Ctx->Event || Ctx->EventThread);
         const bool StartsEvent = (Op == pb_ping && Address != 0);
         if (!EventActive && !StartsEvent && PostboxPeriodMs != ActiveMs)
         {
@@ -3847,7 +4184,10 @@ static void PostboxPollAttached(void* MailboxProcess)
         }
         else if (Op == pb_write)
         {
-            pb::OpenRequestBody(Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
+            {
+                PostboxKeyUse Use(KeyGuard);
+                pb::OpenRequestBody(Stage, Size, Use.Keys, PostboxStatePtr->SessionId, Nonce);
+            }
             const bool Ok = PostboxCopySpoof(MailboxProcess, (address) Address,
                                         Stage, Size, true);
             Status = Ok ? 0 : (int32_t) 0xC0000005;
@@ -3859,7 +4199,10 @@ static void PostboxPollAttached(void* MailboxProcess)
                                         Stage, Size, false);
             if (Ok)
             {
-                pb::SealResponseBody(Stage, Size, KeyGuard.Keys, PostboxStatePtr->SessionId, Nonce);
+                {
+                    PostboxKeyUse Use(KeyGuard);
+                    pb::SealResponseBody(Stage, Size, Use.Keys, PostboxStatePtr->SessionId, Nonce);
+                }
                 ResponseBody = Stage;
                 ResponseLen = Size;
             }
@@ -3924,8 +4267,11 @@ static void PostboxPollAttached(void* MailboxProcess)
             if (Status == 0)
             {
                 __builtin_memcpy(Stage, &NmiCount, sizeof(NmiCount));
-                pb::SealResponseBody(Stage, sizeof(NmiCount), KeyGuard.Keys,
-                                     PostboxStatePtr->SessionId, Nonce);
+                {
+                    PostboxKeyUse Use(KeyGuard);
+                    pb::SealResponseBody(Stage, sizeof(NmiCount), Use.Keys,
+                                         PostboxStatePtr->SessionId, Nonce);
+                }
                 ResponseBody = Stage;
                 ResponseLen = sizeof(NmiCount);
             }
@@ -3953,9 +4299,12 @@ static void PostboxPollAttached(void* MailboxProcess)
             else
             {
                 __builtin_memcpy(Stage, &Result, sizeof(Result));
-                pb::SealResponseBody(Stage, sizeof(Result),
-                                     KeyGuard.Keys, PostboxStatePtr->SessionId,
-                                     Nonce);
+                {
+                    PostboxKeyUse Use(KeyGuard);
+                    pb::SealResponseBody(Stage, sizeof(Result),
+                                         Use.Keys, PostboxStatePtr->SessionId,
+                                         Nonce);
+                }
                 ResponseBody = Stage;
                 ResponseLen = sizeof(Result);
             }
@@ -3995,9 +4344,12 @@ static void PostboxPollAttached(void* MailboxProcess)
         St.DpcEntry = (uint64_t) (uintptr_t)
             PostboxCtx(PostboxStatePtr)->QueueWork.WorkerRoutine;
         __builtin_memcpy(Stage, &St, sizeof(St));
-        pb::SealResponseBody(Stage, sizeof(St),
-                             KeyGuard.Keys, PostboxStatePtr->SessionId,
-                             Nonce);
+        {
+            PostboxKeyUse Use(KeyGuard);
+            pb::SealResponseBody(Stage, sizeof(St),
+                                 Use.Keys, PostboxStatePtr->SessionId,
+                                 Nonce);
+        }
         ResponseBody = Stage;
         ResponseLen = sizeof(St);
     }
@@ -4018,9 +4370,12 @@ static void PostboxPollAttached(void* MailboxProcess)
         else
         {
             __builtin_memcpy(Stage, &Result, sizeof(Result));
-            pb::SealResponseBody(Stage, sizeof(Result),
-                                 KeyGuard.Keys, PostboxStatePtr->SessionId,
-                                 Nonce);
+            {
+                PostboxKeyUse Use(KeyGuard);
+                pb::SealResponseBody(Stage, sizeof(Result),
+                                     Use.Keys, PostboxStatePtr->SessionId,
+                                     Nonce);
+            }
             ResponseBody = Stage;
             ResponseLen = sizeof(Result);
         }
@@ -4045,9 +4400,14 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxWipe(Stage, BodyBytes);
         return;
     }
-    if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Current),
-                               KeyGuard.Keys, PostboxStatePtr->SessionId,
-                               Nonce))
+    bool CurrentOpened;
+    {
+        PostboxKeyUse Use(KeyGuard);
+        CurrentOpened = pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Current),
+                                              Use.Keys, PostboxStatePtr->SessionId,
+                                              Nonce);
+    }
+    if (!CurrentOpened)
     {
         PostboxWipe(&Current, sizeof(Current));
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
@@ -4070,7 +4430,7 @@ static void PostboxPollAttached(void* MailboxProcess)
     const void* EventHandle = (Op == pb_ping && Plain.Address)
                                   ? (void*) (uintptr_t) Plain.Address : nullptr;
     if (PostboxRespond(PostboxStatePtr->MailboxVa, BufferVa, MailboxProcess, Seq, Nonce, Op,
-                       Status, ResponseBody, ResponseLen, KeyGuard.Keys))
+                       Status, ResponseBody, ResponseLen, KeyGuard))
     {
     }
     else
@@ -4079,7 +4439,13 @@ static void PostboxPollAttached(void* MailboxProcess)
     PostboxWipe(Stage, BodyBytes);
 #ifndef POSTBOX_NMI_ALLOW_MAPPED_CALLBACK
     if (EventHandle)
+    {
+#ifdef POSTBOX_EVENT_START
+        (void) PostboxAdoptEvent((void*) EventHandle);
+#else
         (void) PostboxStartEventThread((void*) EventHandle);
+#endif
+    }
 #endif
 
     if (Op == pb_stop)
@@ -4319,6 +4685,7 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxStatePtr->Imports.PsCreateSystemThreadEvent = PostboxRva(g_PsCreateSystemThreadEvent_Raw);
     PostboxStatePtr->Imports.ZwCloseEvent = PostboxRva(g_ZwCloseEvent_Raw);
     PostboxStatePtr->Imports.ExEventObjectType = PostboxRva(g_ExEventObjectType_Raw);
+    PostboxStatePtr->Imports.PsTerminateSystemThread = PostboxRva(g_PsTerminateSystemThread_Raw);
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     PostboxStatePtr->Imports.PsCreateSystemThread = PostboxRva(g_PsCreateSystemThread_Raw);
     PostboxStatePtr->Imports.ZwClose = PostboxRva(g_ZwClose_Raw);
@@ -4353,6 +4720,7 @@ bool PostboxStart(const PostboxConfig* Config)
     g_PsCreateSystemThreadEvent_Raw = 0;
     g_ZwCloseEvent_Raw = 0;
     g_ExEventObjectType_Raw = 0;
+    g_PsTerminateSystemThread_Raw = 0;
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsCreateSystemThread_Raw = 0;
     g_ZwClose_Raw = 0;
@@ -4478,7 +4846,9 @@ bool PostboxStart(const PostboxConfig* Config)
     {
         auto* Ctx = PostboxCtx(PostboxStatePtr);
         __builtin_memset(Ctx, 0, sizeof(*Ctx));
+#ifndef POSTBOX_EVENT_START
         Ctx->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
+#endif
         Ctx->Process = PostboxStatePtr->Process;
         Ctx->Stage = PostboxStatePtr->Stage;
         Ctx->StageIndependent = PostboxStatePtr->StageIndependent ? 1 : 0;
@@ -4493,6 +4863,7 @@ bool PostboxStart(const PostboxConfig* Config)
     // PostboxInstallDpcSpoof replaces these fields with the real nt DPC
     // function and the context after it finds them.
     PostboxInitializeDpc(&PostboxCtx(PostboxStatePtr)->Dpc, nullptr, nullptr);
+#ifndef POSTBOX_EVENT_START
 #if defined(STACK_SPOOF) && defined(NMI_SANITIZE)
     // Must run after KeInitializeDpc: that call overwrites DeferredRoutine and
     // DeferredContext. The install only rewrites those two fields; the timer is
@@ -4516,11 +4887,27 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxWipe(&PostboxStatePtr->Caches, sizeof(PostboxStatePtr->Caches));
 #endif
 #endif
+#endif
 
     PostboxPeriodMs = 4;
     PostboxIdleMs = 0;
     PostboxDeadTicks = 0;
     __atomic_store_n(&PostboxRunning, 1, __ATOMIC_RELEASE);
+#ifdef POSTBOX_EVENT_START
+    PostboxPeriodMs = 1000;
+    PostboxIdleMs = 0;
+    PostboxDeadTicks = 0;
+    if (!PostboxStartEventAtStart())
+    {
+        print(ERROR("Postbox: event thread start failed"));
+        __atomic_store_n(&PostboxRunning, 0, __ATOMIC_RELEASE);
+        PostboxCancel();
+        PostboxFreeStage();
+        PostboxReleaseProcess();
+        PostboxFreeStatePage();
+        return false;
+    }
+#else
     if (!PostboxArm(4, 1))
     {
         // A start without an armed timer is a resident channel-less image. Fail
@@ -4535,6 +4922,7 @@ bool PostboxStart(const PostboxConfig* Config)
         PostboxFreeStatePage();
         return false;
     }
+#endif
 
 #ifdef NMI_SANITIZE
     // The mailbox worker owns detector refresh and monitor re-registration now.
@@ -5045,6 +5433,7 @@ bool VerifyPostboxResolveNames()
         {"PsCreateSystemThread", I.PsCreateSystemThreadEvent},
         {"ZwClose", I.ZwCloseEvent},
         {"ExEventObjectType", I.ExEventObjectType},
+        {"PsTerminateSystemThread", I.PsTerminateSystemThread},
     };
     for (const auto& S : Slots)
     {
