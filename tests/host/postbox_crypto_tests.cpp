@@ -139,8 +139,8 @@ static void TestChaChaBlocksFor()
     CHECK(pb::ChaCha20BlocksFor(63) == 1);
     CHECK(pb::ChaCha20BlocksFor(64) == 1);
     CHECK(pb::ChaCha20BlocksFor(65) == 2);
-    CHECK(pb::ChaCha20BlocksFor(pb::kMaxBodyBytes) == pb::kMaxBodyBlocks);   // 1023
-    CHECK(pb::kMaxBodyBlocks == 1023);
+    CHECK(pb::ChaCha20BlocksFor(pb::kMaxBodyBytes) == pb::kMaxBodyBlocks);   // 255
+    CHECK(pb::kMaxBodyBlocks == 255);
 }
 
 static void TestChaChaCounterWrap()
@@ -401,7 +401,7 @@ static void TestSealOpenWrongNonceFails()
 
 static void TestSealOpenMaxBody()
 {
-    // The protocol's maximum body: 0xFFC0 bytes = 1023 ChaCha blocks.
+    // The protocol's maximum body: 0x3FC0 bytes = 255 ChaCha blocks.
     static uint8_t body[pb::kMaxBodyBytes];
     for (uint32_t i = 0; i < pb::kMaxBodyBytes; ++i)
         body[i] = static_cast<uint8_t>(i * 13 + 7);
@@ -880,7 +880,7 @@ static void TestProtocolConstants()
     // Postbox.h constants the driver and the loader both depend on.
     CHECK(PostboxBytes == 0x48);
     CHECK(PostboxDataAt == 0x48);
-    CHECK(PostboxDataMax == 0xFFC0);
+    CHECK(PostboxDataMax == 0x3FC0);
     CHECK(PostboxSectionBytes == 0x1000);
     CHECK(PostboxSectionHandoffVersion == 2);
     CHECK(PostboxLayoutVersion == 1);
@@ -913,7 +913,7 @@ static void TestProtocolConstants()
     CHECK(pb::kSessionIdOffset == 0x28);
     CHECK(pb::kBufferVaOffset == 0x30);
     CHECK(pb::kBodyOffset == 0x48);
-    CHECK(pb::kMaxBodyBlocks == 1023);
+    CHECK(pb::kMaxBodyBlocks == 255);
 
     // config field offsets the loader writes and the driver reads
     CHECK(offsetof(PostboxConfig, Magic) == 0x00);

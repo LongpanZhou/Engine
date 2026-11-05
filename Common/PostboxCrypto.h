@@ -96,8 +96,8 @@ constexpr uint32_t kMacBytes = 16;
 constexpr uint32_t kSessionIdOffset = 0x28;
 constexpr uint32_t kBufferVaOffset = 0x30;
 constexpr uint32_t kBodyOffset = 0x48;           // body is caller-owned; no inline body
-constexpr uint32_t kMaxBodyBytes = PostboxDataMax;                 // 0xFFC0
-constexpr uint32_t kMaxBodyBlocks = (kMaxBodyBytes + 63u) / 64u;   // 1023
+constexpr uint32_t kMaxBodyBytes = PostboxDataMax;                 // 0x3FC0
+constexpr uint32_t kMaxBodyBlocks = (kMaxBodyBytes + 63u) / 64u;   // 255
 
 static_assert(sizeof(PostboxHeader) == kHeaderBytes, "PostboxHeader layout changed");
 static_assert(offsetof(PostboxHeader, Seq) == 0x00, "Seq offset changed");
@@ -113,7 +113,7 @@ static_assert(offsetof(PostboxHeader, BufferVa) == kBufferVaOffset, "BufferVa of
 static_assert(offsetof(PostboxHeader, Mac) == kMacOffset, "Mac offset changed");
 static_assert(kHeaderCipherOffset + kHeaderCipherBytes == kMacOffset, "control/tag overlap");
 static_assert(kMacOffset + kMacBytes == kHeaderBytes, "tag/header overlap");
-static_assert(kMaxBodyBytes == 0xFFC0, "body size changed");
+static_assert(kMaxBodyBytes == 0x3FC0, "body size changed");
 static_assert(kMaxBodyBlocks <= 1024, "AC-25 4.7 limits the body to 1024 blocks");
 
 // ---------------------------------------------------------------------------
@@ -239,7 +239,7 @@ inline uint64_t ChaCha20BlocksFor(size_t len)
 }
 
 // Returns false without writing if the requested range would wrap the 32-bit
-// block counter (counter + blocks > 2^32). With the protocol's 1023-block
+// block counter (counter + blocks > 2^32). With the protocol's 255-block
 // maximum and counter 0 this never happens.
 inline bool ChaCha20Keystream(uint8_t* out, size_t len, const uint8_t key[32],
                               const uint8_t nonce[12], uint32_t counter)

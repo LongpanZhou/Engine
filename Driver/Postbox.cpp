@@ -4871,7 +4871,7 @@ bool VerifyPostboxStage()
         print(ERROR("VerifyPostboxStage: reaper range is empty"));
         Ok = false;
     }
-    if (StageBytes != PostboxDataMax || StageAllocBytes != 0x10000)
+    if (StageBytes != PostboxDataMax || StageAllocBytes != 0x4000)
     {
         print(ERROR("VerifyPostboxStage: stage size constants changed"));
         Ok = false;
