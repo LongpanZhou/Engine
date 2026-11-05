@@ -3137,8 +3137,11 @@ static bool PostboxStackProbeRun(void* MailboxProcess, address DataVa,
 static void PostboxCancel()
 {
     __atomic_store_n(&PostboxRunning, 0, __ATOMIC_RELEASE);
+#ifndef POSTBOX_EVENT_START
+    // The exact-entry product has no timer or DPC objects in the context.
     PostboxCancelTimer(&PostboxCtx(PostboxStatePtr)->Timer);
     PostboxFlushQueuedDpcs();
+#endif
 #ifdef NMI_SANITIZE
     PostboxNmiSanitizeStop(PostboxStatePtr);
 #endif
@@ -4833,10 +4836,12 @@ bool PostboxStart(const PostboxConfig* Config)
         PostboxStatePtr->ImportBase = 0;
     }
 
+#ifndef POSTBOX_EVENT_START
     PostboxInitializeTimer(&PostboxCtx(PostboxStatePtr)->Timer, 0);   // NotificationTimer
     // PostboxInstallDpcSpoof replaces these fields with the real nt DPC
     // function and the context after it finds them.
     PostboxInitializeDpc(&PostboxCtx(PostboxStatePtr)->Dpc, nullptr, nullptr);
+#endif
 #ifndef POSTBOX_EVENT_START
 #if defined(STACK_SPOOF) && defined(NMI_SANITIZE)
     // Must run after KeInitializeDpc: that call overwrites DeferredRoutine and
