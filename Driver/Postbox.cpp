@@ -59,7 +59,8 @@ struct PostboxWorkContext
     void* Process;                      // 0x08: cached mailbox EPROCESS
     uint8_t* Stage;                     // 0x10: independent NX stage
     uint64_t StageIndependent;          // 0x18
-    uint8_t Pad0[0x68];                 // 0x20..0x87
+    uint64_t ImportBase;                // 0x20: nt base for the RVA import table
+    uint8_t Pad0[0x60];                 // 0x28..0x87
     PostboxWork QueueWork;              // 0x88: item queued by PfSnPowerBoostDpc
     PostboxTimer Timer;                 // 0xA8: KTIMER, same pool block
     PostboxDpc Dpc;                     // 0xE8: KDPC, same pool block
@@ -438,10 +439,18 @@ PostboxMemCaches* PostboxGetMemCaches()
 }
 
 // DV-18: the resident import table stores 32-bit RVAs, not a contiguous array
-// of kernel pointers. ImportBase is the single state-page anchor.
+// of kernel pointers. ImportBase lives in the KFWk block after start; the
+// state-page copy is used only during early start and then zeroed.
+static uint64_t PostboxImportBase(const PostboxState* S)
+{
+    if (!S) return 0;
+    if (S->WorkCtx && S->WorkCtx->ImportBase) return S->WorkCtx->ImportBase;
+    return S->ImportBase;
+}
+
 static uint32_t PostboxRva(address Fn)
 {
-    const uint64_t Nt = PostboxStatePtr ? PostboxStatePtr->ImportBase : 0;
+    const uint64_t Nt = PostboxImportBase(PostboxStatePtr);
     const uint64_t Value = (uint64_t) (uintptr_t) Fn;
     return (Nt && Value >= Nt && Value - Nt <= 0xFFFFFFFFull)
                ? (uint32_t) (Value - Nt) : 0;
@@ -449,15 +458,15 @@ static uint32_t PostboxRva(address Fn)
 
 static address PostboxImport(uint32_t Rva)
 {
-    const uint64_t Nt = PostboxStatePtr ? PostboxStatePtr->ImportBase : 0;
+    const uint64_t Nt = PostboxImportBase(PostboxStatePtr);
     return (Rva && Nt) ? (address) (uintptr_t) (Nt + Rva) : (address) 0;
 }
 
 // Teardown paths exchange PostboxStatePtr to null before they call the saved
-// helpers, so they resolve the RVA against the state page they already own.
+// helpers, so they resolve the RVA against the state/Ctx they already own.
 static address PostboxImportFrom(const PostboxState* S, uint32_t Rva)
 {
-    const uint64_t Nt = S ? S->ImportBase : 0;
+    const uint64_t Nt = PostboxImportBase(S);
     return (Rva && Nt) ? (address) (uintptr_t) (Nt + Rva) : (address) 0;
 }
 
@@ -4300,16 +4309,20 @@ bool PostboxStart(const PostboxConfig* Config)
         }
         __builtin_memset(Ctx, 0, sizeof(*Ctx));
         Ctx->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
-        // #8: relocate the process/stage anchors out of the state page. The
-        // block is already the live object graph root; the state page keeps
-        // only ImportBase and WorkCtx.
+        // #8: relocate the process/stage/import-base anchors out of the state
+        // page. The block is the live object graph root; the state page keeps
+        // only WorkCtx.
         Ctx->Process = PostboxStatePtr->Process;
         Ctx->Stage = PostboxStatePtr->Stage;
         Ctx->StageIndependent = PostboxStatePtr->StageIndependent ? 1 : 0;
+        Ctx->ImportBase = PostboxStatePtr->ImportBase;
         PostboxStatePtr->Process = nullptr;
         PostboxStatePtr->Stage = nullptr;
         PostboxStatePtr->StageIndependent = false;
+        // Publish WorkCtx before clearing the early import base; PostboxImportBase
+        // then resolves through the block.
         PostboxStatePtr->WorkCtx = Ctx;
+        PostboxStatePtr->ImportBase = 0;
         // The timer/DPC now live in the same KFWk block, so the timer table
         // points at pool, not at the unbacked state page. No new tag/block.
         PostboxStatePtr->Timer = &Ctx->Timer;
@@ -4336,8 +4349,8 @@ bool PostboxStart(const PostboxConfig* Config)
     }
 #ifndef NMI_PROBE
     // Gadget discovery and the process/module layout checks are complete.
-    // ImportBase is now the single nt-base anchor; the cache copy is not needed
-    // after start when the mapped callback path is disabled.
+    // ImportBase now lives in the KFWk block; the nt base/size and the cache
+    // copy are not needed after start when the mapped callback path is disabled.
     PostboxStatePtr->NmiSanitize.NtBase = 0;
     PostboxStatePtr->NmiSanitize.NtSize = 0;
     PostboxWipe(&PostboxStatePtr->Caches, sizeof(PostboxStatePtr->Caches));
@@ -4528,10 +4541,17 @@ bool VerifyPostboxStateWipe()
         print(ERROR("VerifyPostboxStateWipe: start state incomplete"));
         Ok = false;
     }
-    // #8: the live stage/process pointers must not remain in the state page.
-    if (PostboxStatePtr->Stage || PostboxStatePtr->Process)
+    // #8: the live stage/process/import-base pointers must not remain in the
+    // state page; ImportBase lives in the KFWk block with them.
+    if (PostboxStatePtr->Stage || PostboxStatePtr->Process ||
+        PostboxStatePtr->ImportBase)
     {
-        print(ERROR("VerifyPostboxStateWipe: stage/process anchors still in the state page"));
+        print(ERROR("VerifyPostboxStateWipe: state-page anchors still set"));
+        Ok = false;
+    }
+    if (!PostboxStatePtr->WorkCtx || !PostboxStatePtr->WorkCtx->ImportBase)
+    {
+        print(ERROR("VerifyPostboxStateWipe: import base missing from KFWk"));
         Ok = false;
     }
     if (!PostboxStatePtr->Imports.MmCopyVirtualMemory ||
