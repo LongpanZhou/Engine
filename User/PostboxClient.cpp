@@ -64,6 +64,12 @@ static ULONGLONG g_HandoffWipeAt = 0;
 static ULONGLONG g_HandoffPublishedAt = 0;
 constexpr ULONGLONG HandoffKeyGraceMs = 60000;
 
+// DV-37: the mailbox is only the sealed 0x48 control block. The body lives in
+// the client's existing image .bss, not in a dedicated private VAD. Callers can
+// later pass their own buffers through Submit's body pointer.
+static PostboxHeader g_Header;
+static uint8_t g_Data[PostboxDataMax];
+
 // The section is intentionally unnamed. The client keeps the creation handle and
 // marks only that handle inheritable; the spawned loader receives it through the
 // inherited handle table. There is no DACL to widen and no Local\ name for a
@@ -114,17 +120,25 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
         return false;
 
     char CommandLine[2048] = {};
+#ifdef POSTBOX_PRODUCT
+    // DV-46: no protocol argv. The section handle travels in the inherited
+    // standard-input slot.
+    const int Written = std::snprintf(CommandLine, sizeof(CommandLine),
+                                      "\"%s\"", Options.LoaderPath);
+#else
     const int Written = std::snprintf(
         CommandLine, sizeof(CommandLine),
         "\"%s\" %s --postbox-handle 0x%llX",
         Options.LoaderPath, Options.LoaderArgs,
         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(Section)));
+#endif
     if (Written < 0 || Written >= static_cast<int>(sizeof(CommandLine)))
     {
         std::printf("postbox: loader command line is too long\n");
         return false;
     }
 
+#ifndef POSTBOX_PRODUCT
     // Gather the client's own std handles. Under cmd's `> log` redirection these are
     // real file handles; a NULL on any side falls back to the pre-fix behaviour, which
     // is safe for the GUI loader and must not regress it.
@@ -147,12 +161,21 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
             HaveStd = false;
         }
     }
+#endif
 
     // Restrict inheritance to the handoff section plus, when valid, the std handles.
     // Without the handle list, bInheritHandles=TRUE hands the child every inheritable
     // handle in the client.
     STARTUPINFOEXA Si{};
     Si.StartupInfo.cb = sizeof(Si);
+#ifdef POSTBOX_PRODUCT
+    // The section handle travels in the inherited standard-input slot; the loader
+    // reads it with GetStdHandle(STD_INPUT_HANDLE), so no argv is needed.
+    Si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+    Si.StartupInfo.hStdInput = Section;
+    Si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    Si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+#endif
     SIZE_T AttrSize = 0;
     InitializeProcThreadAttributeList(nullptr, 2, 0, &AttrSize);
     alignas(16) uint8_t AttrBuf[256] = {};
@@ -169,6 +192,7 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
     }
     HANDLE Inherit[4] = { Section, nullptr, nullptr, nullptr };
     DWORD InheritCount = 1;
+#ifndef POSTBOX_PRODUCT
     if (HaveStd)
     {
         Si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
@@ -179,6 +203,7 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
         for (int i = 0; i < 3; ++i)
             Inherit[1 + i] = Std[i];
     }
+#endif
     if (!UpdateProcThreadAttribute(Si.lpAttributeList, 0,
                                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                    Inherit, InheritCount * sizeof(Inherit[0]),
@@ -292,82 +317,101 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     const uint32_t Seq = (SeqOverride != 0) ? SeqOverride : ++S.Sequence;
     const uint64_t Nonce = ++S.Nonce;
 
-    // Clear the response side before publishing the request. A stale Ack == Seq can
-    // otherwise make the wait return before the driver has run.
-    Header->Seq = 0;
-    Header->Ack = 0;
-    Header->Status = 0;
-    Header->Op = Op;
-    Header->Pid = S.Pid;
-    Header->Address = Address;
-    Header->Size = Size;
-    Header->Nonce = Nonce;
-    Header->SessionId = S.SessionId;
-    std::memset(Header->Mac, 0, sizeof(Header->Mac));
+    // DV-35/DV-47: the whole 0x48 control block is sealed. Fill a local
+    // plaintext, encrypt Seq..BufferVa (0x38 bytes), MAC ciphertext+body, then
+    // publish the sealed block. No plaintext Seq/Ack/Status is visible.
+    PostboxHeader Req{};
+    Req.Seq = Seq;
+    Req.Ack = 0;
+    Req.Status = 0;
+    Req.Op = Op;
+    Req.Pid = S.Pid;
+    Req.Size = Size;
+    Req.Address = Address;
+    Req.Nonce = Nonce;
+    Req.SessionId = S.SessionId;
+    Req.BufferVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Data));
 
     if (Op == pb_write && Size != 0)
         pb::SealRequestBody(Data, Size, S.Keys, S.SessionId, Nonce);
 
-    // Encrypt-then-MAC: seal the 20-byte header block, then MAC the ciphertext.
-    pb::SealRequestHeader(reinterpret_cast<uint8_t*>(Header), S.Keys, S.SessionId, Nonce);
+    pb::SealRequestHeader(reinterpret_cast<uint8_t*>(&Req), S.Keys, S.SessionId, Nonce);
     uint8_t Tag[16];
     pb::MacRequestTag(Tag, S.Keys, S.SessionId, Seq, Nonce, Op,
-                      reinterpret_cast<const uint8_t*>(Header), Data,
+                      reinterpret_cast<const uint8_t*>(&Req), Data,
                       Op == pb_write ? Size : 0);
-    std::memcpy(Header->Mac, Tag, sizeof(Tag));
-
-    MemoryBarrier();
-    Header->Seq = Seq;
+    std::memcpy(Req.Mac, Tag, sizeof(Tag));
+    std::memcpy(Header, &Req, sizeof(Req));
     MemoryBarrier();
 
     const ULONGLONG Deadline = GetTickCount64() + TimeoutMs;
+    uint32_t ZeroReads = 0, RawChanges = 0;
+    uint64_t FirstRaw = 0;
     while (GetTickCount64() < Deadline)
     {
         ExpireHandoffSection(S);
-        if (Header->Ack == Seq) break;
-        Sleep(1);
-    }
-    if (Header->Ack != Seq)
-        return false;
 
-    MemoryBarrier();
+        PostboxHeader Sealed{};
+        std::memcpy(&Sealed, Header, sizeof(Sealed));
+        uint64_t Raw0 = 0;
+        std::memcpy(&Raw0, &Sealed, sizeof(Raw0));
+        if (Raw0 == 0) ++ZeroReads;
+        if (FirstRaw == 0) FirstRaw = Raw0;
+        else if (Raw0 != FirstRaw) ++RawChanges;
+        PostboxHeader Resp = Sealed;
+        if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Resp), S.Keys,
+                                   S.SessionId, Nonce))
+        {
+            Sleep(1);
+            continue;
+        }
+        if (Resp.Ack != Seq || Resp.Nonce != Nonce ||
+            Resp.SessionId != S.SessionId)
+        {
+            Sleep(1);
+            continue;
+        }
 
-    // Latch the plaintext Status before it is MAC-verified; use that value for the tag
-    // and decrypt length, then publish it to the caller. A post-MAC change to the mailbox
-    // Status cannot alter what the caller trusts.
-    const int32_t VerifiedStatus = Header->Status;
-    const uint32_t ResponseBodyLen = PostboxResponseBodyLen(VerifiedStatus, Op, Size);
-    uint8_t ResponseTag[16];
-    pb::MacResponseTag(ResponseTag, S.Keys, S.SessionId, Seq, Header->Ack, VerifiedStatus,
-                       Header->Nonce, Op, Data, ResponseBodyLen);
-    if (!pb::Mac128Equal(ResponseTag, Header->Mac))
-        return false;
-    if (Header->Nonce != Nonce)
-        return false;
+        const int32_t VerifiedStatus = Resp.Status;
+        const uint32_t ResponseBodyLen = PostboxResponseBodyLen(VerifiedStatus, Op, Size);
+        uint8_t ResponseTag[16];
+        pb::MacResponseTag(ResponseTag, S.Keys, S.SessionId, Seq, Resp.Ack,
+                           VerifiedStatus, Resp.Nonce, Op,
+                           reinterpret_cast<const uint8_t*>(&Sealed), Data,
+                           ResponseBodyLen);
+        if (!pb::Mac128Equal(ResponseTag, Sealed.Mac))
+        {
+            Sleep(1);
+            continue;
+        }
 
-    if (VerifiedStatus == 0)
-    {
-        if (Op == pb_read && Size != 0)
-            pb::OpenResponseBody(Data, Size, S.Keys, S.SessionId, Nonce);
+        if (VerifiedStatus == 0)
+        {
+            if (Op == pb_read && Size != 0)
+                pb::OpenResponseBody(Data, Size, S.Keys, S.SessionId, Nonce);
 #ifdef NMI_PROBE
-        else if (Op == pb_nmi_probe)
-            pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxNmiProbeResult)),
-                                 S.Keys, S.SessionId, Nonce);
-        else if (Op == pb_nmi_status)
-            pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxNmiStatus)),
-                                 S.Keys, S.SessionId, Nonce);
+            else if (Op == pb_nmi_probe)
+                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxNmiProbeResult)),
+                                     S.Keys, S.SessionId, Nonce);
+            else if (Op == pb_nmi_status)
+                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxNmiStatus)),
+                                     S.Keys, S.SessionId, Nonce);
 #endif
 #ifdef STACK_PROBE
-        else if (Op == pb_stack_probe)
-            pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxStackProbeResult)),
-                                 S.Keys, S.SessionId, Nonce);
+            else if (Op == pb_stack_probe)
+                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxStackProbeResult)),
+                                     S.Keys, S.SessionId, Nonce);
 #endif
-        else if (Op == pb_nmi)
-            pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(uint64_t)), S.Keys,
-                                 S.SessionId, Nonce);
+            else if (Op == pb_nmi)
+                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(uint64_t)), S.Keys,
+                                     S.SessionId, Nonce);
+        }
+        S.Status = VerifiedStatus;
+        return true;
     }
-    S.Status = VerifiedStatus;
-    return true;
+    std::printf("submit: raw_first=%llX zero_reads=%u raw_changes=%u\n",
+                static_cast<unsigned long long>(FirstRaw), ZeroReads, RawChanges);
+    return false;
 }
 
 // Best-effort teardown on an error path; the driver may already be gone.
@@ -375,7 +419,7 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
 // LastSeq+1; if it did, it is LastSeq and the driver accepts a same-Seq stop.
 static void StopBestEffort(PostboxHeader* Header, uint8_t* Data, ClientSession& S)
 {
-    const PostboxStopPlan Plan = PlanStopBestEffort(Header->Seq);
+    const PostboxStopPlan Plan = PlanStopBestEffort(S.Sequence);
     if (Plan.Submit)
         (void) Submit(Header, Data, S, pb_stop, 0, 0, 1000, Plan.Seq);
 }
@@ -433,50 +477,27 @@ int PostboxClientMain(int argc, char** argv)
 {
     ClientOptions Options{};
     Options.LoaderPath = "mapload.exe";
+#ifdef POSTBOX_PRODUCT
+    // DV-46: no protocol argv in the product. The loader discovers the
+    // inherited handoff section through its standard-input handle.
+    Options.LoaderArgs = "";
+    (void) argc;
+    (void) argv;
+#else
     // Production default: no loader stdout blueprint. Test harnesses can override
     // with --loader-args when they need the loader's evidence lines.
     Options.LoaderArgs = "--sys DriverPlain.sys --provider pte --quiet";
     if (!ParseArguments(argc, argv, Options))
         return 1;
+#endif
 
-    // MEM_TOP_DOWN alone returns the same high address in every fresh process.
-    // Allocate a random-size top-down pad first and keep it: the mailbox is then
-    // placed below the pad at a varying offset. The pad is a private RW VAD with
-    // no protocol data. The client prints the returned address for the loader.
-    uint32_t PadSeed = 0;
-    if (!RandomBytes(&PadSeed, sizeof(PadSeed)))
-        PadSeed = GetTickCount();
-    const SIZE_T PadBytes = (static_cast<SIZE_T>(1) + (PadSeed % 0xFF)) * 0x1000;
-    void* Pad = VirtualAlloc(nullptr, PadBytes,
-                             MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE);
-    (void) Pad;
-
-    // D-05: put a PAGE_NOACCESS guard on each side of the mailbox. The driver's
-    // MailboxVa points at the middle page; a client-side overrun or underrun
-    // faults instead of corrupting an adjacent allocation.
-    constexpr SIZE_T MailboxGuard = 0x1000;
-    void* MailboxAlloc = VirtualAlloc(nullptr, PostboxBytes + 2 * MailboxGuard,
-                                      MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN,
-                                      PAGE_READWRITE);
-    if (!MailboxAlloc)
-    {
-        std::printf("postbox: VirtualAlloc failed, error %lu\n", GetLastError());
-        return 1;
-    }
-    DWORD OldProtect = 0;
-    if (!VirtualProtect(MailboxAlloc, MailboxGuard, PAGE_NOACCESS, &OldProtect) ||
-        !VirtualProtect(static_cast<uint8_t*>(MailboxAlloc) + MailboxGuard + PostboxBytes,
-                        MailboxGuard, PAGE_NOACCESS, &OldProtect))
-    {
-        std::printf("postbox: mailbox guard setup failed, error %lu\n", GetLastError());
-        VirtualFree(MailboxAlloc, 0, MEM_RELEASE);
-        return 1;
-    }
-    void* Base = static_cast<uint8_t*>(MailboxAlloc) + MailboxGuard;
-
-    PostboxHeader* Header = static_cast<PostboxHeader*>(Base);
-    std::memset(Base, 0, PostboxBytes);            // fault in all 16 mailbox pages
-    uint8_t* Data = reinterpret_cast<uint8_t*>(Base) + PostboxDataAt;
+    // DV-37: no dedicated mailbox VAD, guard pages, or pad VAD. The control
+    // block and body live in the client image's own .bss. The driver is given
+    // the small control-block VA and the body VA per request.
+    PostboxHeader* Header = &g_Header;
+    uint8_t* Data = g_Data;
+    std::memset(Header, 0, sizeof(*Header));
+    std::memset(Data, 0, sizeof(g_Data));
 
     ClientSession S{};
     S.Pid = GetCurrentProcessId();
@@ -506,7 +527,7 @@ int PostboxClientMain(int argc, char** argv)
     Handoff.Magic = PostboxSectionHandoffMagic;
     Handoff.Version = PostboxSectionHandoffVersion;
     Handoff.Pid = S.Pid;
-    Handoff.MailboxVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Base));
+    Handoff.MailboxVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Header));
     Handoff.SessionId = SessionId;
     Handoff.CreateTime = CreateTime64;
     Handoff.Reserved = PostboxSectionStateWaiting;
@@ -539,6 +560,8 @@ int PostboxClientMain(int argc, char** argv)
     SecureZeroMemory(MasterCopy, sizeof(MasterCopy));
     S.SessionId = SessionId;
 
+    std::printf("postbox: mailbox=%p data=%p handoff=%p\n",
+                static_cast<void*>(Header), static_cast<void*>(Data), g_HandoffView);
     std::printf("postbox: unnamed handoff section inherited by loader\n");
     std::printf("waiting up to 60 s for the driver...\n");
     std::fflush(stdout);
@@ -547,6 +570,31 @@ int PostboxClientMain(int argc, char** argv)
     // sees it. This makes the client/loader order irrelevant and keeps the lab scripted.
     if (!Submit(Header, Data, S, pb_ping, 0, 0, 60000))
     {
+        // TEMPORARY DIAGNOSTIC: show what the driver left in the mailbox and
+        // try to open it with the request nonce so the response fields are
+        // visible even when the MAC/seq check rejects it.
+        {
+            const uint8_t* Raw = reinterpret_cast<const uint8_t*>(Header);
+            char Hex[0x48 * 3 + 1] = {};
+            for (unsigned i = 0; i < sizeof(*Header); ++i)
+                std::snprintf(Hex + i * 3, 4, " %02X", Raw[i]);
+            std::printf("ping: raw mailbox:%s\n", Hex);
+            PostboxHeader Opened = *Header;
+            if (pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Opened), S.Keys,
+                                      S.SessionId, S.Nonce))
+            {
+                std::printf("ping: opened seq=%u ack=%u status=0x%X op=%u nonce=%llu "
+                            "session=%llX\n",
+                            Opened.Seq, Opened.Ack,
+                            static_cast<unsigned>(Opened.Status), Opened.Op,
+                            static_cast<unsigned long long>(Opened.Nonce),
+                            static_cast<unsigned long long>(Opened.SessionId));
+            }
+            else
+            {
+                std::printf("ping: mailbox header did not open\n");
+            }
+        }
         std::printf("ping: timeout or auth failure (driver not mapped, wrong pid/VA/CreateTime, "
                     "or key/session mismatch)\n");
         CloseHandoffSection(S);
@@ -572,7 +620,8 @@ int PostboxClientMain(int argc, char** argv)
         // D-05: TerminateProcess skips the ClientSession destructor, so wipe the
         // working keys and the mailbox explicitly before the abrupt exit.
         pb::WipePostboxKeys(&S.Keys);
-        SecureZeroMemory(Base, PostboxBytes);
+        SecureZeroMemory(&g_Header, sizeof(g_Header));
+        SecureZeroMemory(g_Data, sizeof(g_Data));
         // Do not leave a fixed test exit code as a kill-path signature.
         uint32_t KillExit = 0;
         if (!RandomBytes(&KillExit, sizeof(KillExit)))
@@ -822,7 +871,7 @@ int PostboxClientMain(int argc, char** argv)
         }
         PostboxNmiStatus St{};
         std::memcpy(&St, Data, sizeof(St));
-        std::printf("nmi status: magic=0x%X active=%u ready=%u detector=%016llx+%llx writes=%llu last_core=%llu last_count=%llu last_user=%llu last_rip=%016llx last_rsp=%016llx refresh_active=%llu refresh_run=%llu refresh_count=%llu list=%016llx nt=%016llx+%llx pslist=%016llx apc_neutralized=%llu thread_start_spoofed=%llu dpc_routine=%016llx dpc_context=%016llx dpc_entry=%016llx\n",
+        std::printf("nmi status: magic=0x%X active=%u ready=%u detector=%016llx+%llx writes=%llu last_core=%llu last_count=%llu last_user=%llu last_rip=%016llx last_rsp=%016llx refresh_active=%llu refresh_run=%llu refresh_count=%llu list=%016llx nt=%016llx+%llx pslist=%016llx apc_neutralized=%llu thread_start_spoofed=%llu\n",
                     St.Magic, St.Active, St.Ready,
                     static_cast<unsigned long long>(St.DetectorBase),
                     static_cast<unsigned long long>(St.DetectorSize),
@@ -840,10 +889,7 @@ int PostboxClientMain(int argc, char** argv)
                     static_cast<unsigned long long>(St.NtSize),
                     static_cast<unsigned long long>(St.PsLoadedModuleList),
                     static_cast<unsigned long long>(St.ApcNeutralized),
-                    static_cast<unsigned long long>(St.ThreadStartSpoofed),
-                    static_cast<unsigned long long>(St.DpcDeferredRoutine),
-                    static_cast<unsigned long long>(St.DpcDeferredContext),
-                    static_cast<unsigned long long>(St.DpcEntry));
+                    static_cast<unsigned long long>(St.ThreadStartSpoofed));
         std::fflush(stdout);
         SecureZeroMemory(Data, PostboxDataMax);
     }
@@ -898,6 +944,7 @@ int PostboxClientMain(int argc, char** argv)
             return 1;
     }
 
+#ifdef NMI_PROBE
     if (Options.NmiStatus)
     {
         // Post-hold read: proves the APC stackwalk countermeasure ran while the
@@ -915,6 +962,7 @@ int PostboxClientMain(int argc, char** argv)
             SecureZeroMemory(Data, PostboxDataMax);
         }
     }
+#endif
 
     if (!Submit(Header, Data, S, pb_stop, 0, 0, 3000))
     {
@@ -924,7 +972,10 @@ int PostboxClientMain(int argc, char** argv)
     std::printf("stop: status=0x%X (timer cancelled; remap before the next run)\n",
                 static_cast<unsigned>(S.Status));
     if (S.Status == 0)
-        SecureZeroMemory(Base, PostboxBytes);
+    {
+        SecureZeroMemory(&g_Header, sizeof(g_Header));
+        SecureZeroMemory(g_Data, sizeof(g_Data));
+    }
 
     // The loader owns provider cleanup after the channel stops. Wait for it so a
     // scripted caller that immediately queries services sees the final state.

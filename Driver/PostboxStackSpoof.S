@@ -62,24 +62,26 @@ PostboxSpoofCall7:
 
 PostboxShadowCall:
     # Entry: eax=arity, rcx=target, rdx=A1, r8=A2, r9=A3, [rsp]=real return.
-    # Stage the volatile inputs in .data: rcx/rdx/r8/r9/rax become scratch for
-    # the shadow save, and an interrupt cannot clobber the staging slots.
-    leaq g_PostboxShadowScratch(%rip), %r11
-    movl %eax, 0(%r11)              # arity
-    movq %rdx, 8(%r11)              # A1
-    movq %r8, 16(%r11)              # A2
-    movq %r9, 24(%r11)              # A3
+    # DV-18: the shadow arrays live at g_PostboxShadowState + 0x800, not in .data.
     movq %rcx, %r10                 # target
+    movq g_PostboxShadowState(%rip), %r11
+    testq %r11, %r11
+    jz 7f
+    addq $0x800, %r11
+    movl %eax, 0x600(%r11)          # arity
+    movq %rdx, 0x608(%r11)          # A1
+    movq %r8, 0x610(%r11)           # A2
+    movq %r9, 0x618(%r11)           # A3
 
     # Save real return, caller RSP+8, and caller R14 at the current depth.
     movq g_PostboxShadowDepth(%rip), %rcx
-    leaq g_PostboxShadowRet(%rip), %rax
+    leaq 0x000(%r11), %rax
     movq (%rsp), %rdx
     movq %rdx, (%rax,%rcx,8)
-    leaq g_PostboxShadowRsp(%rip), %rax
+    leaq 0x200(%r11), %rax
     leaq 8(%rsp), %rdx
     movq %rdx, (%rax,%rcx,8)
-    leaq g_PostboxShadowR14(%rip), %rax
+    leaq 0x400(%r11), %rax
     movq %r14, (%rax,%rcx,8)
     incq g_PostboxShadowDepth(%rip)
 
@@ -91,7 +93,7 @@ PostboxShadowCall:
 
     # Arity-dependent stack arguments: A4 -> R9, then shift A5/A6/A7 down one
     # slot so the target sees them at RSP+0x28/0x30/0x38. RAX is free scratch.
-    movl 0(%r11), %r11d             # arity (zero-extends, drops the base)
+    movl 0x600(%r11), %r11d         # arity (zero-extends, drops the base)
     cmpl $4, %r11d
     jb 1f
     movq 0x28(%rsp), %r9            # A4 -> target R9
@@ -112,10 +114,14 @@ PostboxShadowCall:
     movq %rax, 0x38(%rsp)
 4:
     # Restore the register arguments from the staging slots and jump.
-    leaq g_PostboxShadowScratch(%rip), %r11
-    movq 8(%r11), %rcx              # A1
-    movq 16(%r11), %rdx             # A2
-    movq 24(%r11), %r8              # A3
+    movq g_PostboxShadowState(%rip), %r11
+    testq %r11, %r11
+    jz 7f
+    addq $0x800, %r11
+    movq 0x608(%r11), %rcx          # A1
+    movq 0x610(%r11), %rdx          # A2
+    movq 0x618(%r11), %r8           # A3
+7:
     jmp *%r10
 
 # Return trampoline. Entered via the nt `jmp [r14+0x83]` gadget with RSP at the
@@ -126,13 +132,17 @@ PostboxShadowCall:
 PostboxShadowReturn:
     decq g_PostboxShadowDepth(%rip)
     movq g_PostboxShadowDepth(%rip), %rcx
-    leaq g_PostboxShadowRet(%rip), %rdx
-    movq (%rdx,%rcx,8), %r10        # real return
-    leaq g_PostboxShadowRsp(%rip), %rdx
-    movq (%rdx,%rcx,8), %rsp        # caller RSP + 8
-    leaq g_PostboxShadowR14(%rip), %rdx
-    movq (%rdx,%rcx,8), %r14        # caller R14
+    movq g_PostboxShadowState(%rip), %rdx
+    testq %rdx, %rdx
+    jz 1f
+    addq $0x800, %rdx
+    movq 0x000(%rdx,%rcx,8), %r10   # real return
+    movq 0x200(%rdx,%rcx,8), %rsp   # caller RSP + 8
+    movq 0x400(%rdx,%rcx,8), %r14   # caller R14
     jmp *%r10
+1:
+    # State gone during teardown: fall back to the current stack.
+    ret
 
 # Stable MmCopyVirtualMemory fake-stack stub. Kept separate from the shadow
 # thunk so kernel APIs with complex arguments are not run on the shadow path.

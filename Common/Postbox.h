@@ -26,9 +26,10 @@ constexpr uint64_t POSTBOX_BUILD_HASH = 0x9061d574d28ac4b2ull;   // FNV-1a of Dr
 // The opt-in POSTBOX_NMI build adds a constructed-IDT NMI gate (Driver/PostboxNmi.*)
 // and the pb_nmi op; it does not change the mailbox or config layout.
 
-constexpr uint32_t PostboxBytes = 0x10000;          // 64 KiB mailbox
-constexpr uint32_t PostboxDataAt = 0x40;            // body starts after the header
-constexpr uint32_t PostboxDataMax = PostboxBytes - PostboxDataAt;
+// DV-35/DV-37/DV-47: the mailbox is only the sealed control block.  The body
+// is transferred through a caller-owned buffer named by PostboxHeader.BufferVa.
+constexpr uint32_t PostboxDataMax = 0xFFC0;          // max body bytes per request
+constexpr uint32_t PostboxDataAt = 0x48;             // control block size
 
 enum PostboxOp : uint32_t
 {
@@ -92,12 +93,8 @@ struct PostboxNmiStatus
     uint64_t PsLoadedModuleList;
     uint64_t ApcNeutralized;
     uint64_t ThreadStartSpoofed;
-    // T0+ probe evidence: live KDPC fields and the detached DPC entry.
-    uint64_t DpcDeferredRoutine;
-    uint64_t DpcDeferredContext;
-    uint64_t DpcEntry;
 };
-static_assert(sizeof(PostboxNmiStatus) == 0xB0, "NMI status ABI changed");
+static_assert(sizeof(PostboxNmiStatus) == 0x98, "NMI status ABI changed");
 #endif
 
 // Test-only call-site stack probe. The MmCopyVirtualMemory trampoline records
@@ -130,21 +127,25 @@ static_assert(sizeof(PostboxStackProbeResult) == 0x78, "stack probe result ABI c
 // 8-byte aligned. Packing this struct would make the atomic accesses unaligned.
 struct alignas(8) PostboxHeader
 {
-    volatile uint32_t Seq;          // client increments after a request is written
-    volatile uint32_t Ack;          // driver sets to Seq when the request is done
-    volatile int32_t Status;        // NTSTATUS of the last request
-    uint32_t Op;                    // PostboxOp
-    uint32_t Pid;                   // client-side diagnostic; ignored by the driver
-    uint32_t Size;                  // bytes in the body
-    uint64_t Address;               // target VA for read/write
-    uint64_t Nonce;                 // per-request 64-bit counter (MAC/cipher input)
-    uint8_t Mac[16];                // 128-bit SipHash-2-4 tag
-    uint64_t SessionId;             // per-session random ID (was Reserved[8])
+    volatile uint32_t Seq;          // sealed: client request sequence
+    volatile uint32_t Ack;          // sealed: driver response sequence
+    volatile int32_t Status;        // sealed: NTSTATUS of the last request
+    uint32_t Op;                    // sealed: PostboxOp
+    uint32_t Pid;                   // sealed: client diagnostic; ignored by the driver
+    uint32_t Size;                  // sealed: bytes in the body
+    uint64_t Address;               // sealed: target VA for read/write
+    uint64_t Nonce;                 // sealed: per-request counter
+    uint64_t SessionId;             // sealed: per-session random ID
+    uint64_t BufferVa;              // sealed: caller-owned body buffer
+    uint8_t Mac[16];                // 128-bit SipHash-2-4 tag over ciphertext+body
 };
 
-static_assert(sizeof(PostboxHeader) == PostboxDataAt, "header must end at the body");
+constexpr uint32_t PostboxBytes = sizeof(PostboxHeader);
+static_assert(sizeof(PostboxHeader) == PostboxDataAt, "control block must be 0x48 bytes");
 static_assert((offsetof(PostboxHeader, Seq) % 4) == 0, "Seq must be 4-byte aligned");
 static_assert((offsetof(PostboxHeader, Address) % 8) == 0, "Address must be 8-byte aligned");
+static_assert(offsetof(PostboxHeader, BufferVa) == 0x30, "BufferVa offset changed");
+static_assert(offsetof(PostboxHeader, Mac) == 0x38, "Mac offset changed");
 
 constexpr uint32_t PostboxConfigMagic = 0x8E2B41D7;   // non-ASCII config tag
 
@@ -367,16 +368,32 @@ inline bool PostboxRequestShapeOk(bool KnownOp, bool ZeroBodyOp, uint32_t Op,
 // MmUserProbeAddress, the size must fit the stage, and a write must not
 // overlap the mailbox header (it would clobber Seq/Ack/Status mid-request).
 inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
-                                  uint64_t MailboxVa, uint32_t StageBytes)
+                                  uint64_t BufferVa, uint64_t MailboxVa,
+                                  uint32_t StageBytes)
 {
     if (Op != pb_read && Op != pb_write) return true;
 
     const bool InRange = Address && Address < PostboxUserLimit && Size <= StageBytes &&
                          Address <= (PostboxUserLimit - 1 - Size);
+    const bool BufferRange = BufferVa && BufferVa < PostboxUserLimit &&
+                             Size <= StageBytes &&
+                             BufferVa <= (PostboxUserLimit - 1 - Size);
     const bool OverlapsHeader = InRange && Op == pb_write && Size != 0 &&
-                                Address < MailboxVa + PostboxDataAt &&
+                                Address < MailboxVa + PostboxBytes &&
                                 Address + Size > MailboxVa;
-    return InRange && !OverlapsHeader;
+    const bool BufferOverlapsHeader = BufferRange && Size != 0 &&
+                                      BufferVa < MailboxVa + PostboxBytes &&
+                                      BufferVa + Size > MailboxVa;
+    return InRange && BufferRange && !OverlapsHeader && !BufferOverlapsHeader;
+}
+
+// Legacy test overload: the pre-DV-37 API had no separate body VA. Use a
+// harmless user buffer so the target/mailbox checks remain the ones under test.
+inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
+                                  uint64_t MailboxVa, uint32_t StageBytes)
+{
+    constexpr uint64_t kLegacyBodyVa = 0x20000;
+    return PostboxRequestRangeOk(Op, Size, Address, kLegacyBodyVa, MailboxVa, StageBytes);
 }
 
 inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullptr)

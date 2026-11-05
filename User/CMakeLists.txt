@@ -3,6 +3,10 @@ project(PostboxClient)
 
 set(CMAKE_CXX_STANDARD 23)
 
+# DV-46: windowless GUI product client. Test builds keep the console/argv
+# harness; the product binary removes the console window and protocol argv.
+option(POSTBOX_PRODUCT "Build the windowless no-argv product client" OFF)
+
 # The legacy shared-memory default channel client is gone. The product client is
 # the Postbox-only build; the loader is built from the repository root.
 add_executable(PostboxClient PostboxOnly.cpp PostboxClient.cpp)
@@ -23,3 +27,10 @@ target_link_options(PostboxClient PRIVATE
         -Wl,--gc-sections         # Remove unused sections
         -s                        # Strip all symbols
 )
+
+if(POSTBOX_PRODUCT)
+    target_compile_definitions(PostboxClient PRIVATE POSTBOX_PRODUCT=1)
+    target_link_options(PostboxClient PRIVATE
+            -mwindows
+            -Wl,-entry:mainCRTStartup)
+endif()

@@ -319,24 +319,21 @@ static void TestSealOpenHeaderAndBody()
     CHECK(pb::OpenRequestBody(body, sizeof(body), keys, sessionId, nonce64));
     CHECK(memcmp(body, plain, sizeof(body)) == 0);
 
-    // header: ONLY the 20 bytes at 0x0C..0x1F are sealed. Fill every byte so a
-    // wrong cipher offset/length (e.g. sealing into the Nonce) is caught.
+    // DV-35/DV-47: the whole 0x38-byte control plaintext is sealed; only the
+    // 16-byte tag at 0x38..0x47 stays in the clear.
     uint8_t header[pb::kHeaderBytes];
     for (uint32_t i = 0; i < sizeof(header); ++i) header[i] = static_cast<uint8_t>(i * 3 + 1);
     uint8_t headerPlain[pb::kHeaderBytes];
     memcpy(headerPlain, header, sizeof(header));
 
     CHECK(pb::SealRequestHeader(header, keys, sessionId, nonce64));
-    bool lowUnchanged = true, highUnchanged = true, cipherChanged = false;
-    for (uint32_t i = 0; i < pb::kHeaderCipherOffset; ++i)
-        if (header[i] != headerPlain[i]) lowUnchanged = false;
-    for (uint32_t i = pb::kNonceOffset; i < sizeof(header); ++i)
-        if (header[i] != headerPlain[i]) highUnchanged = false;
-    for (uint32_t i = pb::kHeaderCipherOffset; i < pb::kNonceOffset; ++i)
-        if (header[i] != headerPlain[i]) cipherChanged = true;
-    CHECK(lowUnchanged);      // Seq/Ack/Status untouched
-    CHECK(highUnchanged);     // Nonce/Mac/SessionId untouched
-    CHECK(cipherChanged);     // Op/Pid/Size/Address sealed
+    bool tagUnchanged = true, controlChanged = false;
+    for (uint32_t i = pb::kMacOffset; i < sizeof(header); ++i)
+        if (header[i] != headerPlain[i]) tagUnchanged = false;
+    for (uint32_t i = 0; i < pb::kMacOffset; ++i)
+        if (header[i] != headerPlain[i]) controlChanged = true;
+    CHECK(tagUnchanged);      // Mac/tag stays in the clear
+    CHECK(controlChanged);    // Seq..BufferVa sealed
 
     CHECK(pb::OpenRequestHeader(header, keys, sessionId, nonce64));
     CHECK(memcmp(header, headerPlain, sizeof(header)) == 0);
@@ -597,6 +594,9 @@ static void TestMacResponseCanonicalBytes()
     const int32_t status = 0;
     const uint64_t nonce64 = 0x42;
     uint8_t body[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t responseHeader[pb::kHeaderBytes] = {};
+    for (uint32_t i = 0; i < sizeof(responseHeader); ++i)
+        responseHeader[i] = static_cast<uint8_t>(i + 0x40);
 
     Canon canon;
     canon.U8(pb::kMacResponseDomainVersion);         // 0x21
@@ -608,6 +608,7 @@ static void TestMacResponseCanonicalBytes()
     canon.U32(static_cast<uint32_t>(status));
     canon.U64(nonce64);
     canon.U32(sizeof(body));
+    canon.Raw(responseHeader, pb::kHeaderCipherBytes);
     canon.Raw(body, sizeof(body));
 
     uint8_t expected[16];
@@ -616,7 +617,7 @@ static void TestMacResponseCanonicalBytes()
 
     uint8_t tag[16];
     pb::MacResponseTag(tag, keys, sessionId, seq, ack, status, nonce64, pb_read,
-                       body, sizeof(body));
+                       responseHeader, body, sizeof(body));
     CHECK(memcmp(tag, expected, 16) == 0);
 
     // request and response domains differ (direction confusion fails even
@@ -671,8 +672,10 @@ static void TestMacResponseCoverage()
 
     // pb_nmi coverage must equal the manual composition with bodyLen 8
     uint8_t manual[16];
+    uint8_t zeroHeader[pb::kHeaderBytes] = {};
     pb::Mac128State m;
     pb::MacResponseInit(&m, keys, sessionId, seq, ack, status, nonce64, 8);
+    pb::MacResponseHeader(&m, zeroHeader);
     pb::MacResponseBody(&m, body, 8);
     pb::Mac128Final(&m, manual);
     CHECK(memcmp(nmiA, manual, 16) == 0);
@@ -731,7 +734,7 @@ static void TestHeaderAccessors()
 static void TestAbiContracts()
 {
     CHECK(sizeof(pb::PostboxKeys) == 64);
-    CHECK(sizeof(PostboxHeader) == 0x40);
+    CHECK(sizeof(PostboxHeader) == 0x48);
     CHECK(sizeof(PostboxSectionHandoff) == 0x48);
     CHECK(sizeof(PostboxConfig) == 0x110);
     CHECK(sizeof(PostboxImageLayout) == 0xB0);
@@ -846,8 +849,8 @@ static void TestPageFlagsMergeAndBodyLengths()
 static void TestProtocolConstants()
 {
     // Postbox.h constants the driver and the loader both depend on.
-    CHECK(PostboxBytes == 0x10000);
-    CHECK(PostboxDataAt == 0x40);
+    CHECK(PostboxBytes == 0x48);
+    CHECK(PostboxDataAt == 0x48);
     CHECK(PostboxDataMax == 0xFFC0);
     CHECK(PostboxSectionBytes == 0x1000);
     CHECK(PostboxSectionHandoffVersion == 2);
@@ -872,14 +875,15 @@ static void TestProtocolConstants()
     CHECK(PostboxSectionStatePublishing == 4);
     CHECK(PostboxSectionStateWithdrawn == 5);
 
-    CHECK(pb::kHeaderBytes == 0x40);
-    CHECK(pb::kHeaderCipherOffset == 0x0C);
-    CHECK(pb::kHeaderCipherBytes == 20);
+    CHECK(pb::kHeaderBytes == 0x48);
+    CHECK(pb::kHeaderCipherOffset == 0x00);
+    CHECK(pb::kHeaderCipherBytes == 0x38);
     CHECK(pb::kNonceOffset == 0x20);
-    CHECK(pb::kMacOffset == 0x28);
+    CHECK(pb::kMacOffset == 0x38);
     CHECK(pb::kMacBytes == 16);
-    CHECK(pb::kSessionIdOffset == 0x38);
-    CHECK(pb::kBodyOffset == 0x40);
+    CHECK(pb::kSessionIdOffset == 0x28);
+    CHECK(pb::kBufferVaOffset == 0x30);
+    CHECK(pb::kBodyOffset == 0x48);
     CHECK(pb::kMaxBodyBlocks == 1023);
 
     // config field offsets the loader writes and the driver reads

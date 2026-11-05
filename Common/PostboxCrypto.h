@@ -87,14 +87,15 @@ namespace pb
 // Mailbox layout constants (must match Postbox.h)
 // ---------------------------------------------------------------------------
 
-constexpr uint32_t kHeaderBytes = 0x40;
-constexpr uint32_t kHeaderCipherOffset = 0x0C;   // Op
-constexpr uint32_t kHeaderCipherBytes = 20;      // Op, Pid, Size, Address
+constexpr uint32_t kHeaderBytes = 0x48;
+constexpr uint32_t kHeaderCipherOffset = 0x00;   // whole control plaintext
+constexpr uint32_t kHeaderCipherBytes = 0x38;    // Seq..BufferVa
 constexpr uint32_t kNonceOffset = 0x20;
-constexpr uint32_t kMacOffset = 0x28;
+constexpr uint32_t kMacOffset = 0x38;
 constexpr uint32_t kMacBytes = 16;
-constexpr uint32_t kSessionIdOffset = 0x38;      // PostboxHeader.SessionId
-constexpr uint32_t kBodyOffset = 0x40;
+constexpr uint32_t kSessionIdOffset = 0x28;
+constexpr uint32_t kBufferVaOffset = 0x30;
+constexpr uint32_t kBodyOffset = 0x48;           // body is caller-owned; no inline body
 constexpr uint32_t kMaxBodyBytes = PostboxDataMax;                 // 0xFFC0
 constexpr uint32_t kMaxBodyBlocks = (kMaxBodyBytes + 63u) / 64u;   // 1023
 
@@ -102,17 +103,17 @@ static_assert(sizeof(PostboxHeader) == kHeaderBytes, "PostboxHeader layout chang
 static_assert(offsetof(PostboxHeader, Seq) == 0x00, "Seq offset changed");
 static_assert(offsetof(PostboxHeader, Ack) == 0x04, "Ack offset changed");
 static_assert(offsetof(PostboxHeader, Status) == 0x08, "Status offset changed");
-static_assert(offsetof(PostboxHeader, Op) == kHeaderCipherOffset, "Op offset changed");
+static_assert(offsetof(PostboxHeader, Op) == 0x0C, "Op offset changed");
 static_assert(offsetof(PostboxHeader, Pid) == 0x10, "Pid offset changed");
 static_assert(offsetof(PostboxHeader, Size) == 0x14, "Size offset changed");
 static_assert(offsetof(PostboxHeader, Address) == 0x18, "Address offset changed");
 static_assert(offsetof(PostboxHeader, Nonce) == kNonceOffset, "Nonce offset changed");
-static_assert(offsetof(PostboxHeader, Mac) == kMacOffset, "Mac offset changed");
 static_assert(offsetof(PostboxHeader, SessionId) == kSessionIdOffset, "SessionId offset changed");
-static_assert(kHeaderCipherOffset + kHeaderCipherBytes == kNonceOffset, "header/Nonce overlap");
-static_assert(kMacOffset + kMacBytes == kSessionIdOffset, "Mac/SessionId overlap");
-static_assert(kSessionIdOffset + 8 == kBodyOffset, "SessionId/body overlap");
-static_assert(kMaxBodyBytes == PostboxBytes - PostboxDataAt, "body size changed");
+static_assert(offsetof(PostboxHeader, BufferVa) == kBufferVaOffset, "BufferVa offset changed");
+static_assert(offsetof(PostboxHeader, Mac) == kMacOffset, "Mac offset changed");
+static_assert(kHeaderCipherOffset + kHeaderCipherBytes == kMacOffset, "control/tag overlap");
+static_assert(kMacOffset + kMacBytes == kHeaderBytes, "tag/header overlap");
+static_assert(kMaxBodyBytes == 0xFFC0, "body size changed");
 static_assert(kMaxBodyBlocks <= 1024, "AC-25 4.7 limits the body to 1024 blocks");
 
 // ---------------------------------------------------------------------------
@@ -618,6 +619,11 @@ inline void MacResponseInit(Mac128State* s, const PostboxKeys& keys,
     Mac128UpdateU32LE(s, bodyLen);
 }
 
+inline void MacResponseHeader(Mac128State* s, const uint8_t header[kHeaderBytes])
+{
+    Mac128Update(s, header + kHeaderCipherOffset, kHeaderCipherBytes);
+}
+
 inline void MacResponseBody(Mac128State* s, const void* body, uint32_t bodyLen)
 {
     Mac128Update(s, body, bodyLen);
@@ -652,14 +658,28 @@ inline void MacRequestTag(uint8_t tag[16], const PostboxKeys& keys,
 inline void MacResponseTag(uint8_t tag[16], const PostboxKeys& keys,
                            uint64_t sessionId, uint32_t seq, uint32_t ack,
                            int32_t status, uint64_t nonce64, uint32_t requestOp,
-                           const void* body, uint32_t bodyLen)
+                           const uint8_t header[kHeaderBytes], const void* body,
+                           uint32_t bodyLen)
 {
     const uint32_t covered = (requestOp == pb_read || requestOp == pb_nmi) ? bodyLen : 0;
     Mac128State s;
     MacResponseInit(&s, keys, sessionId, seq, ack, status, nonce64, covered);
+    MacResponseHeader(&s, header);
     if (covered != 0)
         MacResponseBody(&s, body, covered);
     Mac128Final(&s, tag);
+}
+
+// Test compatibility: callers that do not model the sealed control block get a
+// zero header. Production always uses the overload above.
+inline void MacResponseTag(uint8_t tag[16], const PostboxKeys& keys,
+                           uint64_t sessionId, uint32_t seq, uint32_t ack,
+                           int32_t status, uint64_t nonce64, uint32_t requestOp,
+                           const void* body, uint32_t bodyLen)
+{
+    uint8_t zero[kHeaderBytes] = {};
+    MacResponseTag(tag, keys, sessionId, seq, ack, status, nonce64, requestOp,
+                   zero, body, bodyLen);
 }
 
 // ---------------------------------------------------------------------------
