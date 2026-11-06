@@ -16,21 +16,10 @@
 #include <cstdio>
 #include <cstring>
 
+#include "check.h"
 #include "../../Common/Postbox.h"
 #include "../../Common/PostboxCrypto.h"
 #include "../../Common/PostboxJobCrypto.h"
-
-static unsigned g_Pass = 0;
-static unsigned g_Fail = 0;
-
-static void Report(bool ok, const char* file, unsigned line, const char* expr)
-{
-    if (ok) { ++g_Pass; return; }
-    ++g_Fail;
-    std::printf("FAIL %s:%u: %s\n", file, line, expr);
-}
-
-#define CHECK(expr) Report((expr), __FILE__, __LINE__, #expr)
 
 static PostboxJobConfig MakeValidConfig()
 {

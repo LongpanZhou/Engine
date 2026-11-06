@@ -25,23 +25,13 @@
 #include <cstring>
 #include <initializer_list>
 
+#include "check.h"
 #include "../../Common/Postbox.h"
 #include "../../Common/PostboxCrypto.h"
 
 // ---------------------------------------------------------------------------
 // Micro harness
 // ---------------------------------------------------------------------------
-
-static unsigned g_Pass = 0;
-static unsigned g_Fail = 0;
-
-static void Report(bool ok, const char* file, unsigned line, const char* expr)
-{
-    if (ok) ++g_Pass;
-    else { ++g_Fail; std::printf("[FAIL] %s:%u  %s\n", file, line, expr); }
-}
-
-#define CHECK(Cond) Report((Cond), __FILE__, __LINE__, #Cond)
 
 static void MakeKeys(pb::PostboxKeys* keys, uint8_t seed)
 {

@@ -26,6 +26,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "check.h"
+
 // --- driver unity preamble (mirrors main.cpp, minimal subset) --------------
 
 #include "../../Driver/Lib/structs.h"
@@ -63,17 +65,6 @@ extern "C" void** __imp_PsLoadedModuleList = &g_HostPsLoadedModuleList;
 // ---------------------------------------------------------------------------
 // Micro harness
 // ---------------------------------------------------------------------------
-
-static unsigned g_Pass = 0;
-static unsigned g_Fail = 0;
-
-static void Report(bool ok, const char* file, unsigned line, const char* expr)
-{
-    if (ok) ++g_Pass;
-    else { ++g_Fail; std::printf("[FAIL] %s:%u  %s\n", file, line, expr); }
-}
-
-#define CHECK(Cond) Report((Cond), __FILE__, __LINE__, #Cond)
 
 // address has an implicit operator uintptr_t(); use it for comparisons.
 static uintptr_t AddrOf(address A) { return static_cast<uintptr_t>(A); }
