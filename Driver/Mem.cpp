@@ -964,10 +964,11 @@ static uint32_t VerifyOneAddress(address Va, cr3 SystemCR3, const char *What)
     // PFN's PteAddress is the PDE/PDPTE), so skip the comparison for large-page samples
     address MmVirtual{};
     if (PageSize == Page_4KB) MmVirtual = win::MmGetVirtualForPhysical(MmPhysical);
-    if (MmVirtual && (uint64_t) GetVirtualAddress(MmPhysical) != (uint64_t) MmVirtual)
+    const address OurVirtual = MmVirtual ? GetVirtualAddress(MmPhysical) : address{};
+    if (MmVirtual && (uint64_t) OurVirtual != (uint64_t) MmVirtual)
     {
         print(ERROR("VerifyMemory: %s %p: PA->VA ours %p, MM %p"), What, (void *) Va,
-              (void *) GetVirtualAddress(MmPhysical), (void *) MmVirtual);
+              (void *) OurVirtual, (void *) MmVirtual);
         Failures++;
     }
 

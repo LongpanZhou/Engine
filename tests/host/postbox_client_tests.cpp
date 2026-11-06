@@ -34,8 +34,9 @@ static void TestParseMilliseconds()
 
 static void TestParseArguments()
 {
+    char exe[] = "postbox";
+
     {
-        char exe[] = "postbox";
         char a1[] = "--hold"; char v1[] = "1000";
         char a2[] = "--hold-ping"; char v2[] = "250";
         char a3[] = "--loader"; char v3[] = "C:\\loader.exe";
@@ -52,7 +53,6 @@ static void TestParseArguments()
     }
 
     {
-        char exe[] = "postbox";
         char a1[] = "--kill";
         char* argv[] = {exe, a1};
         ClientOptions o{};
@@ -62,7 +62,6 @@ static void TestParseArguments()
 
     {
         // missing values are hard errors
-        char exe[] = "postbox";
         char a1[] = "--hold";
         char* argv[] = {exe, a1};
         ClientOptions o{};
@@ -86,7 +85,6 @@ static void TestParseArguments()
 
 #ifdef NMI_PROBE
     {
-        char exe[] = "postbox";
         char a1[] = "--nmi-probe";
         char a2[] = "--nmi-spin"; char v2[] = "12";
         char a3[] = "--nmi-status";
@@ -101,7 +99,6 @@ static void TestParseArguments()
 #endif
 #ifdef STACK_PROBE
     {
-        char exe[] = "postbox";
         char a1[] = "--stack-probe";
         char* argv[] = {exe, a1};
         ClientOptions o{};

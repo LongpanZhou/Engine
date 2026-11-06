@@ -336,8 +336,6 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     // publish the sealed block. No plaintext Seq/Ack/Status is visible.
     PostboxHeader Req{};
     Req.Seq = Seq;
-    Req.Ack = 0;
-    Req.Status = 0;
     Req.Op = Op;
     Req.Pid = S.Pid;
     Req.Size = Size;
@@ -365,7 +363,7 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     {
         ExpireHandoffSection(S);
 
-        PostboxHeader Sealed{};
+        PostboxHeader Sealed;
         std::memcpy(&Sealed, Header, sizeof(Sealed));
         PostboxHeader Resp = Sealed;
         if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Resp), S.Keys,

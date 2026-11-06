@@ -91,7 +91,8 @@ static bool WideNameEquals(const _UNICODE_STRING* A, const _UNICODE_STRING* B)
     if (!A || !B || !A->Buffer || !B->Buffer) return false;
     if (A->Length != B->Length || (A->Length & 1)) return false;
 
-    for (uint32_t i = 0; i < A->Length / sizeof(wchar_t); ++i)
+    const uint32_t Chars = A->Length / sizeof(wchar_t);
+    for (uint32_t i = 0; i < Chars; ++i)
         if (!(A->Buffer[i] == B->Buffer[i] || (A->Buffer[i] | 0x20) == (B->Buffer[i] | 0x20)))
             return false;
 
@@ -1262,7 +1263,8 @@ static bool UnlinkHashBucketEntries(ULONGLONG* Heads, const wchar_t* Base, uint3
 
     for (uint32_t HeadIndex = 0; HeadIndex < HashBucketHeadCount; ++HeadIndex)
     {
-        uint64_t* Link = (uint64_t*) &Heads[HeadIndex];
+        uint64_t* const HeadLink = (uint64_t*) &Heads[HeadIndex];
+        uint64_t* Link = HeadLink;
         uint64_t Current = __atomic_load_n(Link, __ATOMIC_SEQ_CST);
         uint32_t Walked = 0, Retries = 0;
 
@@ -1277,7 +1279,7 @@ static bool UnlinkHashBucketEntries(ULONGLONG* Heads, const wchar_t* Base, uint3
             uint64_t Next = *(uint64_t*) (uintptr_t) Current;
             if (HashBucketEntryMatches(Current, Base, BaseChars))
             {
-                if (Link == (uint64_t*) &Heads[HeadIndex])
+                if (Link == HeadLink)
                 {
                     if (!__atomic_compare_exchange_n(Link, &Current, Next, false,
                                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
@@ -1369,6 +1371,8 @@ void VerifyKernelHashBucketList(const _UNICODE_STRING* Target, uint32_t Timestam
         return;
     }
 
+    const wchar_t* const Base = Target->Buffer;
+    const uint32_t BaseChars = (uint32_t) Target->Length / 2;
     uint32_t Walked = 0, Leaked = 0;
     bool Complete = true;
 
@@ -1387,8 +1391,7 @@ void VerifyKernelHashBucketList(const _UNICODE_STRING* Target, uint32_t Timestam
                 break;
             }
 
-            if (HashBucketEntryMatches(Current, Target->Buffer,
-                                       (uint32_t) Target->Length / 2))
+            if (HashBucketEntryMatches(Current, Base, BaseChars))
             {
                 print(ERROR("VerifyHashBucket: entry %p still names this driver"), (void*) Current);
                 Leaked++;

@@ -169,34 +169,30 @@ static void TestConfigValid()
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.AllocSize = 0; }));
 
     // Edges that must be accepted.
-    {
+    auto IsValid = [&err](auto mutate) {
         PostboxJobConfig c = MakeValidConfig();
+        mutate(c);
+        return PostboxJobConfigValid(c, &err);
+    };
+
+    CHECK(IsValid([](PostboxJobConfig& c) {
         c.SectionVa = PostboxUserLimit - c.SectionSize;   // exact edge
-        CHECK(PostboxJobConfigValid(c, &err));
-    }
-    {
-        PostboxJobConfig c = MakeValidConfig();
+    }));
+    CHECK(IsValid([](PostboxJobConfig& c) {
         c.SectionSize = PostboxJobSectionMax;             // exact max
-        CHECK(PostboxJobConfigValid(c, &err));
-    }
-    {
-        PostboxJobConfig c = MakeValidConfig();
+    }));
+    CHECK(IsValid([](PostboxJobConfig& c) {
         c.Count = PostboxJobMax;                          // exact max
-        CHECK(PostboxJobConfigValid(c, &err));
-    }
-    {
-        PostboxJobConfig c = MakeValidConfig();
+    }));
+    CHECK(IsValid([](PostboxJobConfig& c) {
         c.TargetPid = 0;                                  // current process
         c.TargetCreateTime = 0;
-        CHECK(PostboxJobConfigValid(c, &err));
-    }
-    {
+    }));
+    CHECK(IsValid([](PostboxJobConfig& c) {
         // v2 validates the full 32-byte master, not the v1 16-byte prefix.
-        PostboxJobConfig c = MakeValidConfig();
         memset(c.Key, 0, sizeof(c.Key));
         c.Key[31] = 1;
-        CHECK(PostboxJobConfigValid(c, &err));
-    }
+    }));
     {
         PostboxJobConfig ok = MakeValidConfig();
         CHECK(PostboxJobConfigValid(ok));                 // error output optional
@@ -259,31 +255,29 @@ static void TestBatchValid()
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Jobs[0].DataOffset = 0x1000; }));
 
     // Edges that must be accepted.
-    {
-        PostboxJobBatch b = MakeValidBatch(cfg);
-        b.Jobs[1].DataOffset = sizeof(PostboxJobBatch);    // first legal data offset
-        b.Jobs[1].Size = 0x100;
-        CHECK(PostboxJobBatchValid(b, cfg, &err));
-    }
-    {
-        PostboxJobBatch b = MakeValidBatch(cfg);
-        b.Jobs[1].Address = PostboxUserLimit - 0x100;      // exact end
-        b.Jobs[1].Size = 0x100;
-        CHECK(PostboxJobBatchValid(b, cfg, &err));
-    }
-    {
-        PostboxJobBatch b = MakeValidBatch(cfg);
-        b.Jobs[1].DataOffset = 0x3000 - 0x100;             // exact end
-        b.Jobs[1].Size = 0x100;
-        CHECK(PostboxJobBatchValid(b, cfg, &err));
-    }
-    {
-        // A write job is valid with the same range rules.
+    auto IsValid = [&err](auto mutate) {
         PostboxJobConfig c = MakeValidConfig();
         PostboxJobBatch b = MakeValidBatch(c);
+        mutate(b);
+        return PostboxJobBatchValid(b, c, &err);
+    };
+
+    CHECK(IsValid([](PostboxJobBatch& b) {
+        b.Jobs[1].DataOffset = sizeof(PostboxJobBatch);    // first legal data offset
+        b.Jobs[1].Size = 0x100;
+    }));
+    CHECK(IsValid([](PostboxJobBatch& b) {
+        b.Jobs[1].Address = PostboxUserLimit - 0x100;      // exact end
+        b.Jobs[1].Size = 0x100;
+    }));
+    CHECK(IsValid([](PostboxJobBatch& b) {
+        b.Jobs[1].DataOffset = 0x3000 - 0x100;             // exact end
+        b.Jobs[1].Size = 0x100;
+    }));
+    CHECK(IsValid([](PostboxJobBatch& b) {
+        // A write job is valid with the same range rules.
         b.Jobs[1].Op = pb_job_write;
-        CHECK(PostboxJobBatchValid(b, c, &err));
-    }
+    }));
     {
         PostboxJobConfig ok = MakeValidConfig();
         PostboxJobBatch b = MakeValidBatch(ok);
@@ -326,10 +320,7 @@ static void TestJobCrypto()
     memcpy(masterCopy, master, sizeof(masterCopy));
     pb::DerivePostboxKeys(&keys, masterCopy);
 
-    bool masterWiped = true;
-    for (uint32_t i = 0; i < sizeof(masterCopy); ++i)
-        masterWiped = masterWiped && masterCopy[i] == 0;
-    CHECK(masterWiped);
+    CHECK(AllBytesZero(masterCopy, sizeof(masterCopy)));
 
     PostboxJobConfig cfg = MakeValidConfig();
     PostboxJobBatch batch = MakeValidBatch(cfg);

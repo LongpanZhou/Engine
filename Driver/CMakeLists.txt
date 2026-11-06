@@ -13,7 +13,7 @@ set(SEED_VALUE 20261017)
 file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/seed.h"
      "#pragma once\n#define SEED ${SEED_VALUE}\n")
 
-# The only build switch: Debug enables print(); Build is the stealth release.
+# DEBUG_BUILD enables print(); the default build is the stealth release.
 option(DEBUG_BUILD "Compile with print() output enabled" OFF)
 
 set(VARIANT_DEFINES)

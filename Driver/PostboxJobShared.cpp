@@ -110,12 +110,12 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
     for (uint64_t Va = L.ImageBase; Va < End; Va += 0x1000)
     {
         uint32_t Flags = PostboxPageRNx;
+        const uint64_t PageEnd = Va + 0x1000;
         for (uint32_t i = 0; i < L.SectionCount; ++i)
         {
             const PostboxSectionLayout& S = L.Sections[i];
             const uint64_t SecStart = L.ImageBase + S.Rva;
             const uint64_t SecEnd = SecStart + S.Size;
-            const uint64_t PageEnd = Va + 0x1000;
             if (PageEnd <= (SecStart & ~0xFFFull) ||
                 Va >= ((SecEnd + 0xFFF) & ~0xFFFull))
                 continue;

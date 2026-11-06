@@ -154,10 +154,7 @@ static void TestChaChaCounterWrap()
     CHECK(pb::ChaCha20Keystream(out, 512, key, nonce, 0xFFFFFFF8u));
     memset(out, 0xAA, sizeof(out));
     CHECK(!pb::ChaCha20Keystream(out, 512, key, nonce, 0xFFFFFFF9u));
-    bool untouched = true;
-    for (uint32_t i = 0; i < sizeof(out); ++i)
-        if (out[i] != 0xAA) untouched = false;
-    CHECK(untouched);
+    CHECK(AllBytesEqual(out, sizeof(out), 0xAA));
 
     // a single block at the very top of the counter space is valid
     CHECK(pb::ChaCha20Keystream(out, 64, key, nonce, 0xFFFFFFFFu));
@@ -173,10 +170,7 @@ static void TestChaChaXorWrapReject()
     memset(out, 0xAA, sizeof(out));
 
     CHECK(!pb::ChaCha20Xor(out, 512, key, nonce, 0xFFFFFFF9u));   // 8 blocks wrap
-    bool untouched = true;
-    for (uint32_t i = 0; i < sizeof(out); ++i)
-        if (out[i] != 0xAA) untouched = false;
-    CHECK(untouched);
+    CHECK(AllBytesEqual(out, sizeof(out), 0xAA));
 
     CHECK(!pb::ChaCha20Xor(out, 128, key, nonce, 0xFFFFFFFFu));   // 2 blocks wrap
     CHECK(pb::ChaCha20Xor(out, 0, key, nonce, 0xFFFFFFFFu));      // zero length ok
@@ -223,10 +217,7 @@ static void TestDerivePostboxKeys()
     pb::DerivePostboxKeys(&k1, master);
 
     // the master is wiped in place, all 32 bytes
-    bool wiped = true;
-    for (uint32_t i = 0; i < 32; ++i)
-        if (master[i] != 0) wiped = false;
-    CHECK(wiped);
+    CHECK(AllBytesZero(master, sizeof(master)));
 
     // deterministic: same master -> identical subkeys
     pb::DerivePostboxKeys(&k1again, masterCopy);
@@ -353,11 +344,10 @@ static void TestSealOpenHeaderAndBody()
     memcpy(headerPlain, header, sizeof(header));
 
     CHECK(pb::SealRequestHeader(header, keys, sessionId, nonce64));
-    bool tagUnchanged = true, controlChanged = false;
-    for (uint32_t i = pb::kMacOffset; i < sizeof(header); ++i)
-        if (header[i] != headerPlain[i]) tagUnchanged = false;
-    for (uint32_t i = 0; i < pb::kMacOffset; ++i)
-        if (header[i] != headerPlain[i]) controlChanged = true;
+    const bool tagUnchanged =
+        memcmp(header + pb::kMacOffset, headerPlain + pb::kMacOffset,
+               sizeof(header) - pb::kMacOffset) == 0;
+    const bool controlChanged = memcmp(header, headerPlain, pb::kMacOffset) != 0;
     CHECK(tagUnchanged);      // Mac/tag stays in the clear
     CHECK(controlChanged);    // Seq..BufferVa sealed
 
@@ -469,10 +459,7 @@ static void TestMac128FinalWipesState()
     pb::Mac128Final(&s, tag);
     const uint8_t zero[sizeof(s)] = {};
     CHECK(memcmp(&s, zero, sizeof(s)) == 0);         // state wiped
-    bool tagNonZero = false;
-    for (uint32_t i = 0; i < 16; ++i)
-        if (tag[i] != 0) tagNonZero = true;
-    CHECK(tagNonZero);
+    CHECK(AnyByteNonZero(tag, sizeof(tag)));
 }
 
 // ===========================================================================

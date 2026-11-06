@@ -69,9 +69,9 @@ namespace mapload {
     }
     static bool EnablePrivilege(const char*) { return true; }
     // Configurable workspace root for LoadConfig("") tests.
-static char g_TestWorkspaceRoot[MAX_PATH] = {};
+    static char g_TestWorkspaceRoot[MAX_PATH] = {};
 
-static void WorkspaceRoot(char* out, size_t outlen)
+    static void WorkspaceRoot(char* out, size_t outlen)
     {
         if (!out || !outlen) return;
         strncpy_s(out, outlen, g_TestWorkspaceRoot, _TRUNCATE);
@@ -191,6 +191,12 @@ extern "C" {
 // 1. mapper/map.cpp - range guard + relocations
 // ===========================================================================
 
+// Every fixture below puts the 64-bit NT headers at file offset 0x40.
+static IMAGE_NT_HEADERS64* NtHeaders(std::vector<uint8_t>& image)
+{
+    return reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+}
+
 // Minimal 64-bit PE: 64-byte DOS header at 0, NT headers at 0x40, one
 // ".text" section header; SizeOfImage 0x2000. DataDirectories returned via
 // the two input RVA/Size pairs.
@@ -203,7 +209,7 @@ static std::vector<uint8_t> BuildMiniPe(DWORD RelocRva = 0, DWORD RelocSize = 0,
     dos->e_magic = IMAGE_DOS_SIGNATURE;
     dos->e_lfanew = 0x40;
 
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = NtHeaders(image);
     nt->Signature = IMAGE_NT_SIGNATURE;
     nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
     nt->FileHeader.NumberOfSections = 1;
@@ -282,7 +288,7 @@ static void TestApplyRelocsRejects()
     // directory range outside the image: {0x1FF8, 16} ends at 0x2008 > 0x2000,
     // rejected by the RangeInImage guard before any block is read
     image = BuildMiniPe();
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = NtHeaders(image);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1FF8, 16};
     CHECK(!mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
@@ -384,7 +390,7 @@ static void AddNtImport(std::vector<uint8_t>& image, uint32_t dirRva)
     orig->u1.AddressOfData = dirRva + 0x60;
     (orig + 1)->u1.AddressOfData = 0;                       // terminator
 
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = NtHeaders(image);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {dirRva, sizeof(IMAGE_IMPORT_DESCRIPTOR) * 2};
 }
@@ -415,7 +421,7 @@ static void TestResolveImportsRejects()
     // the ntoskrnl-only _stricmp check (there is no explicit blank-name test in
     // the product; the empty string simply does not equal "ntoskrnl.exe")
     auto image = BuildMiniPe();
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = NtHeaders(image);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {0x1700, sizeof(IMAGE_IMPORT_DESCRIPTOR)};
 
@@ -427,7 +433,7 @@ static void TestResolveImportsRejects()
 
     // non-ntoskrnl import -> reject (the mapload contract is ntoskrnl-only)
     image = BuildMiniPe();
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    nt = NtHeaders(image);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {0x1700, sizeof(IMAGE_IMPORT_DESCRIPTOR)};
     imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(image.data() + 0x1700);
@@ -444,7 +450,7 @@ static void TestResolveImportsRejects()
 
     // no-import image resolves trivially ("imports: none declared")
     image = BuildMiniPe();
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    nt = NtHeaders(image);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = {0, 0};
     CHECK(mapload::mapper::ResolveImports(image.data(), static_cast<DWORD>(image.size())));
 }
@@ -561,7 +567,7 @@ static void TestStripImportMetadataOftZero()
     // and the module name/descriptor are still wiped. This pins the documented
     // limitation (the by-name metadata is not stripped in this shape).
     auto image = BuildMiniPe();
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = NtHeaders(image);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {0x1700, sizeof(IMAGE_IMPORT_DESCRIPTOR) * 2};
 
@@ -598,7 +604,7 @@ static void TestStripImportMetadata()
 
     mapload::mapper::StripImportMetadata(image.data(), static_cast<DWORD>(image.size()));
 
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = NtHeaders(image);
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     CHECK(dir.VirtualAddress == 0 && dir.Size == 0);
 
@@ -617,16 +623,10 @@ static void TestStripImportMetadata()
     CHECK(ilt[1].u1.AddressOfData == 0);
 
     // by-name entry: WORD hint + 26-byte name = 28 bytes zeroed
-    bool byNameZero = true;
-    for (uint32_t i = 0; i < 2 + 26; ++i)
-        if (image[0x1700 + 0x60 + i] != 0) byNameZero = false;
-    CHECK(byNameZero);
+    CHECK(AllBytesZero(image.data() + 0x1700 + 0x60, 2 + 26));
 
     // module name "ntoskrnl.exe" (12 bytes incl. NUL) fully zeroed
-    bool nameZero = true;
-    for (uint32_t i = 0; i < 12; ++i)
-        if (image[0x1700 + 0x40 + i] != 0) nameZero = false;
-    CHECK(nameZero);
+    CHECK(AllBytesZero(image.data() + 0x1700 + 0x40, 12));
 }
 
 // ===========================================================================
@@ -825,7 +825,7 @@ static std::vector<uint8_t> BuildMapImagePe()
     dos->e_magic = IMAGE_DOS_SIGNATURE;
     dos->e_lfanew = 0x40;
 
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(f.data() + 0x40);
+    auto* nt = NtHeaders(f);
     nt->Signature = IMAGE_NT_SIGNATURE;
     nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
     nt->FileHeader.NumberOfSections = 4;
@@ -946,13 +946,8 @@ static void TestMapImageEndToEnd()
         const uint8_t zeroDesc[sizeof(IMAGE_IMPORT_DESCRIPTOR)] = {};
         CHECK(memcmp(pub + 0x1100, zeroDesc, sizeof(zeroDesc)) == 0);
 
-        bool relocZero = true, pdataZero = true;
-        for (uint32_t i = 0; i < 0x200; ++i)
-            if (pub[0x2000 + i]) relocZero = false;
-        for (uint32_t i = 0; i < 0x100; ++i)
-            if (pub[0x2800 + i]) pdataZero = false;
-        CHECK(relocZero);
-        CHECK(pdataZero);                          // StripPdata = true
+        CHECK(AllBytesZero(pub + 0x2000, 0x200));
+        CHECK(AllBytesZero(pub + 0x2800, 0x100));   // StripPdata = true
     }
 
     // Unaligned mode (MAPPED_SAFE payloads): raw base used as-is; .pdata kept.
@@ -965,10 +960,7 @@ static void TestMapImageEndToEnd()
     CHECK(pub != nullptr);
     if (pub)
     {
-        bool pdataNonZero = false;
-        for (uint32_t i = 0; i < 0x100; ++i)
-            if (pub[0x2800 + i]) pdataNonZero = true;
-        CHECK(pdataNonZero);
+        CHECK(AnyByteNonZero(pub + 0x2800, 0x100));
     }
 
     // Independent pages: allocated through KfAllocIndependentPages, base as-is.
@@ -1001,17 +993,15 @@ static void TestMapImageValidation()
     CHECK(Rejects(badPE));
 
     auto stripped = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(stripped.data() + 0x40)->FileHeader.Characteristics
-        |= IMAGE_FILE_RELOCS_STRIPPED;
+    NtHeaders(stripped)->FileHeader.Characteristics |= IMAGE_FILE_RELOCS_STRIPPED;
     CHECK(Rejects(stripped));
 
     auto badEntry = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(badEntry.data() + 0x40)
-        ->OptionalHeader.AddressOfEntryPoint = 0x1800;  // .PAGE, not executable
+    NtHeaders(badEntry)->OptionalHeader.AddressOfEntryPoint = 0x1800;  // outside .text
     CHECK(Rejects(badEntry));
 
     auto badSection = BuildMapImagePe();
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(badSection.data() + 0x40);
+    auto* nt = NtHeaders(badSection);
     IMAGE_FIRST_SECTION(nt)[0].PointerToRawData = 0xFF00;   // past the file
     CHECK(Rejects(badSection));
 
@@ -1020,33 +1010,27 @@ static void TestMapImageValidation()
     CHECK(Rejects(badLfanew));
 
     auto pe32 = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(pe32.data() + 0x40)
-        ->OptionalHeader.Magic = 0x10B;                    // PE32, not PE32+
+    NtHeaders(pe32)->OptionalHeader.Magic = 0x10B;                    // PE32, not PE32+
     CHECK(Rejects(pe32));
 
     auto zeroImage = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(zeroImage.data() + 0x40)
-        ->OptionalHeader.SizeOfImage = 0;
+    NtHeaders(zeroImage)->OptionalHeader.SizeOfImage = 0;
     CHECK(Rejects(zeroImage));
 
     auto hugeImage = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(hugeImage.data() + 0x40)
-        ->OptionalHeader.SizeOfImage = 0x20000000;
+    NtHeaders(hugeImage)->OptionalHeader.SizeOfImage = 0x20000000;
     CHECK(Rejects(hugeImage));
 
     auto noSections = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(noSections.data() + 0x40)
-        ->FileHeader.NumberOfSections = 0;
+    NtHeaders(noSections)->FileHeader.NumberOfSections = 0;
     CHECK(Rejects(noSections));
 
     auto tooManySections = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(tooManySections.data() + 0x40)
-        ->FileHeader.NumberOfSections = 97;
+    NtHeaders(tooManySections)->FileHeader.NumberOfSections = 97;
     CHECK(Rejects(tooManySections));
 
     auto badHeaders = BuildMapImagePe();
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(badHeaders.data() + 0x40)
-        ->OptionalHeader.SizeOfHeaders = 0x100;             // does not cover NT headers
+    NtHeaders(badHeaders)->OptionalHeader.SizeOfHeaders = 0x100;             // does not cover NT headers
     CHECK(Rejects(badHeaders));
 }
 
@@ -1260,13 +1244,11 @@ static void TestFillPostboxImageLayout()
     CHECK(!mapload::FillPostboxImageLayout(bad, 0, 0, 0, &L));
 
     auto pe32 = file;
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(pe32.data() + 0x40)
-        ->OptionalHeader.Magic = 0x10B;         // PE32, not PE32+
+    NtHeaders(pe32)->OptionalHeader.Magic = 0x10B;         // PE32, not PE32+
     CHECK(!mapload::FillPostboxImageLayout(pe32, 0, 0, 0, &L));
 
     auto badSize = file;
-    reinterpret_cast<IMAGE_NT_HEADERS64*>(badSize.data() + 0x40)
-        ->OptionalHeader.SizeOfImage = 0;
+    NtHeaders(badSize)->OptionalHeader.SizeOfImage = 0;
     CHECK(!mapload::FillPostboxImageLayout(badSize, 0, 0, 0, &L));
 }
 
@@ -1347,7 +1329,7 @@ static void TestZeroSectionByName()
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(image.data());
     dos->e_magic = IMAGE_DOS_SIGNATURE;
     dos->e_lfanew = 0x40;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = NtHeaders(image);
     nt->Signature = IMAGE_NT_SIGNATURE;
     nt->FileHeader.NumberOfSections = 3;
     nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
@@ -1370,10 +1352,7 @@ static void TestZeroSectionByName()
     CHECK(mapload::ZeroSectionByName(image.data(), image.size(), sec, 3, ".reloc", &rva)
           == 0x100);
     CHECK(rva == 0x1800);
-    bool relocZero = true;
-    for (uint32_t i = 0; i < 0x100; ++i)
-        if (image[0x1800 + i]) relocZero = false;
-    CHECK(relocZero);
+    CHECK(AllBytesZero(image.data() + 0x1800, 0x100));
     CHECK(image[0x1900] == 0xAA);              // .pdata untouched by the .reloc call
 
     CHECK(mapload::ZeroSectionByName(image.data(), image.size(), sec, 3, ".pdata", &rva)
@@ -1413,9 +1392,7 @@ static void TestFreeMappedImageZeroed()
             base, size, independent,
             [&r](uint64_t b, const void* d, size_t s) {
                 ++r.Writes; r.WriteBase = b; r.WriteSize = s;
-                const uint8_t* p = static_cast<const uint8_t*>(d);
-                for (size_t i = 0; i < s; ++i)
-                    if (p[i]) r.WriteAllZero = false;
+                r.WriteAllZero = AllBytesZero(d, s) && r.WriteAllZero;
                 return r.WriteOk;
             },
             [&r](uint64_t b, size_t s) {

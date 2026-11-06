@@ -142,7 +142,8 @@ static void TestEncodedNamesCrossDecode()
     // byte transforms the runtime decode rules implement, row by row.
     const char name[] = "PsLoadedModuleList";
     const auto encoded = EncodeName(name);
-    for (size_t i = 0; i < strlen(name); ++i)
+    const size_t nameLen = strlen(name);
+    for (size_t i = 0; i < nameLen; ++i)
         CHECK(static_cast<unsigned char>(encoded.Bytes[i]) ==
               static_cast<unsigned char>(name[i] ^ SEED));
 }

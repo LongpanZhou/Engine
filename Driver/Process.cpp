@@ -110,18 +110,24 @@ address EnumerateKProcess(const wchar_t *ProcessName)
     return nullptr;
 }
 
-// True if the process's image path ends in ProcessName, with a '\' before it. Only the file name counts, not the directory
-bool ProcessHasName(_EPROCESS *pProcess, const wchar_t *ProcessName)
+// Shared suffix check: the caller supplies the target length when it is fixed across a walk.
+static bool ProcessHasNameOfLength(_EPROCESS *pProcess, const wchar_t *ProcessName, size_t targetLen)
 {
     if (!pProcess->ImageFilePointer || !pProcess->ImageFilePointer->FileName.Length) return false;
 
-    size_t targetLen = WideStringLength(ProcessName);
     size_t processLen = pProcess->ImageFilePointer->FileName.Length / sizeof(wchar_t);
     if (!targetLen || processLen <= targetLen) return false;
 
     const wchar_t *FileName = pProcess->ImageFilePointer->FileName.Buffer;
     size_t NameStart = processLen - targetLen;
     return FileName[NameStart - 1] == L'\\' && BytesEqual(FileName + NameStart, ProcessName, targetLen * sizeof(wchar_t));
+}
+
+// True if the process's image path ends in ProcessName, with a '\' before it. Only the file name counts, not the directory
+bool ProcessHasName(_EPROCESS *pProcess, const wchar_t *ProcessName)
+{
+    if (!pProcess->ImageFilePointer || !pProcess->ImageFilePointer->FileName.Length) return false;
+    return ProcessHasNameOfLength(pProcess, ProcessName, WideStringLength(ProcessName));
 }
 
 _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1)
@@ -143,6 +149,7 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
     // counts are far below the bound, so a well-formed list ends long before it
     constexpr uint32_t MaxProcessWalk = 4096;
     uint32_t Count = 0;
+    size_t TargetNameLength = 0;   // fixed for the walk; measured on the first matchable entry
 
     // The Flink read has a race window: the list is mutated at process create/exit under locks
     // this walk does not take, so an entry may unlink between being observed and being followed.
@@ -157,11 +164,13 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
         if (pProcess->UniqueProcessId == (void *) PID)
             return pProcess;
 
-        // Skip entries without a file path.
+        // Skip entries without a file path. The fixed target name is measured
+        // once, on the first candidate that can actually match.
         if (!pProcess->ImageFilePointer || !pProcess->ImageFilePointer->FileName.Length)
             continue;
 
-        if (ProcessHasName(pProcess, ProcessName)) return pProcess;
+        if (!TargetNameLength) TargetNameLength = WideStringLength(ProcessName);
+        if (ProcessHasNameOfLength(pProcess, ProcessName, TargetNameLength)) return pProcess;
     } while (pCurrent && pCurrent != pHead && Count < MaxProcessWalk);
 
     // Not Found

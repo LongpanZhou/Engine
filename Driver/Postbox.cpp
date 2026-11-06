@@ -594,7 +594,7 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
     uint64_t* Pde = SelfMapEntry(address((uint64_t) (uintptr_t) Pte));
     uint64_t* Pdpte = SelfMapEntry(address((uint64_t) (uintptr_t) Pde));
     uint64_t* Pml4e = SelfMapEntry(address((uint64_t) (uintptr_t) Pdpte));
-    if (!Pml4e || !Pdpte || !Pde || !Pte) return false;
+    if (!Pml4e || !Pdpte || !Pde) return false;
 
     if (!(*Pml4e & 1) || !(*Pdpte & 1) || !(*Pde & 1)) return false;
     if (*Pdpte & (1ull << 7)) return false;       // 1 GB page
@@ -2248,12 +2248,12 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout, bool FlushAllC
     for (uint64_t Va = L.ImageBase; Va < End; Va += 0x1000)
     {
         uint32_t Flags = PostboxPageRNx;
+        const uint64_t PageEnd = Va + 0x1000;
         for (uint32_t i = 0; i < L.SectionCount; ++i)
         {
             const PostboxSectionLayout& S = L.Sections[i];
             const uint64_t SecStart = L.ImageBase + S.Rva;
             const uint64_t SecEnd = SecStart + S.Size;
-            const uint64_t PageEnd = Va + 0x1000;
             if (PageEnd <= (SecStart & ~0xFFFull) ||
                 Va >= ((SecEnd + 0xFFF) & ~0xFFFull))
                 continue;
@@ -3057,10 +3057,10 @@ static void PostboxCancel()
 #endif
 }
 
-// Re-arms the timer. PASSIVE_LEVEL (PostboxStart or the work routine) and, with
-// PASSIVE_LEVEL only (start and the work routine). Returns false when the timer
-// was not armed (running clear or KeSetCoalescableTimer returned a failure);
-// PostboxStart treats that as a failed start.
+// Re-arms the timer. PASSIVE_LEVEL only (PostboxStart and the work routine).
+// Returns false when the timer was not armed (running clear or
+// KeSetCoalescableTimer returned a failure); PostboxStart treats that as a
+// failed start.
 //
 // With POSTBOX_ONESHOT_TIMER the period is scheduled as a jittered one-shot due time and
 // the period argument is 0, so _KTIMER.Period stays 0: the timer table carries no fixed
@@ -3783,11 +3783,12 @@ static bool PostboxStartEventAtStart()
 extern "C" void PostboxWorkRoutine(void*)
 {
     PostboxState* State = PostboxStatePtr;
+    PostboxWorkContext* Ctx = State ? PostboxCtx(State) : nullptr;
     // The nt work thunk has already consumed [State+0x1000]. Clear the mapped
     // entry for the worker run and teardown; it is repopulated only immediately
     // before the next timer arm. The armed interval remains the unavoidable
     // residency window because the nt DPC cannot write the entry itself.
-    if (State && PostboxCtx(State)) PostboxCtx(State)->Entry = 0;
+    if (Ctx) Ctx->Entry = 0;
 #ifdef STACK_SPOOF
     // The worker runs at PASSIVE_LEVEL and owns the shadow stack. Enable the
     // per-API wrappers only here; the DPC path keeps its direct calls and can
@@ -3837,16 +3838,16 @@ extern "C" void PostboxWorkRoutine(void*)
     // timer after each poll. This runs at PASSIVE and before the spoof gate is
     // cleared, so the timer set uses the shadow stack. A stop sets Running=0
     // during the poll and skips the re-arm.
-    if (State && PostboxCtx(State) && !PostboxCtx(State)->Event &&
+    if (Ctx && !Ctx->Event &&
         __atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE))
     {
-        PostboxCtx(State)->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
+        Ctx->Entry = (uint64_t) (uintptr_t) &PostboxWorkEntry;
         (void) PostboxArm(PostboxPeriodMs,
                           PostboxPeriodMs <= 8u ? 1u :
                           (PostboxPeriodMs <= 100u ? 10u : 50u));
     }
 #ifdef STACK_SPOOF
-    if (!(State && PostboxCtx(State) && PostboxCtx(State)->Event))
+    if (!(Ctx && Ctx->Event))
         g_PostboxApiShadow = 0;
 #endif
 }
@@ -4245,10 +4246,10 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     // Do not publish a response body after the client has moved on. This narrows the
     // timeout/body-overwrite race; the stage keeps the MAC and the published bytes identical.
-    // Zero-body ops (ping/stop) cannot overwrite a body, and the re-read is the
+    // Zero-body ops cannot overwrite a body, and the re-read is the
     // path that currently sees the spoofed frame's transient state; skip it for them.
     PostboxHeader CurrentSealed{};
-    PostboxHeader Current = CurrentSealed;
+    PostboxHeader Current{};
     auto AbortRecheck = [&]()
     {
         PostboxWipe(&Current, sizeof(Current));
@@ -4286,13 +4287,8 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     const void* EventHandle = (Op == pb_ping && Plain.Address)
                                   ? (void*) (uintptr_t) Plain.Address : nullptr;
-    if (PostboxRespond(PostboxStatePtr->MailboxVa, BufferVa, MailboxProcess, Seq, Nonce, Op,
-                       Status, ResponseBody, ResponseLen, KeyGuard))
-    {
-    }
-    else
-    {
-    }
+    (void) PostboxRespond(PostboxStatePtr->MailboxVa, BufferVa, MailboxProcess, Seq, Nonce, Op,
+                          Status, ResponseBody, ResponseLen, KeyGuard);
     PostboxWipe(Stage, BodyBytes);
 #ifndef POSTBOX_NMI_ALLOW_MAPPED_CALLBACK
     if (EventHandle)
@@ -4370,7 +4366,8 @@ static void PostboxPoll()
 
     // The EPROCESS reference and create-time check were done once in PostboxStart.
     // The pointer lives in the KFWk block, not the state page.
-    void* Process = PostboxCtx(PostboxStatePtr) ? PostboxCtx(PostboxStatePtr)->Process : nullptr;
+    PostboxWorkContext* const Ctx = PostboxCtx(PostboxStatePtr);
+    void* Process = Ctx ? Ctx->Process : nullptr;
     if (!Process)
     {
         PostboxDeadTick();

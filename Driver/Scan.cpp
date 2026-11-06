@@ -160,7 +160,8 @@ address SignatureScan(const void *StartAddress, const void *EndAddress, const ch
     while (First < size && Signature[First] == '?')
         ++First;
 
-    for (const char *Current = (char *) StartAddress; Current <= (char *) ((size_t) EndAddress - size); ++Current)
+    const char *Last = (char *) ((size_t) EndAddress - size);
+    for (const char *Current = (char *) StartAddress; Current <= Last; ++Current)
     {
         // In range by construction: First < size, and the loop bound holds Current + size <= EndAddress
         if (First < size && Current[First] != Signature[First]) continue;

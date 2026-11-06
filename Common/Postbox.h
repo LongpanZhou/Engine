@@ -375,10 +375,10 @@ inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
 {
     if (Op != pb_read && Op != pb_write) return true;
 
-    const bool InRange = Address && Address < PostboxUserLimit && Size <= StageBytes &&
+    const bool SizeOk = Size <= StageBytes;
+    const bool InRange = Address && Address < PostboxUserLimit && SizeOk &&
                          Address <= (PostboxUserLimit - 1 - Size);
-    const bool BufferRange = BufferVa && BufferVa < PostboxUserLimit &&
-                             Size <= StageBytes &&
+    const bool BufferRange = BufferVa && BufferVa < PostboxUserLimit && SizeOk &&
                              BufferVa <= (PostboxUserLimit - 1 - Size);
     const bool OverlapsHeader = InRange && Op == pb_write && Size != 0 &&
                                 Address < MailboxVa + PostboxBytes &&
