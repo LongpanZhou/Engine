@@ -43,7 +43,7 @@ static PostboxJobConfig MakeValidConfig()
     cfg.TargetPid = 1234;
     cfg.TargetCreateTime = 0x1122334455667788ull;
     cfg.Nonce = 0x99AABBCCDDEEFF00ull;
-    for (uint32_t i = 0; i < 16; ++i)
+    for (uint32_t i = 0; i < sizeof(cfg.Key); ++i)
         cfg.Key[i] = static_cast<uint8_t>(i + 1);
     cfg.Mac = 0x123456789ABCDEF0ull;
     for (uint32_t i = 0; i < 7; ++i)
@@ -199,6 +199,13 @@ static void TestConfigValid()
         PostboxJobConfig c = MakeValidConfig();
         c.TargetPid = 0;                                  // current process
         c.TargetCreateTime = 0;
+        CHECK(PostboxJobConfigValid(c, &err));
+    }
+    {
+        // v2 validates the full 32-byte master, not the v1 16-byte prefix.
+        PostboxJobConfig c = MakeValidConfig();
+        memset(c.Key, 0, sizeof(c.Key));
+        c.Key[31] = 1;
         CHECK(PostboxJobConfigValid(c, &err));
     }
     {

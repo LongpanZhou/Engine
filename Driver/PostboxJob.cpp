@@ -97,10 +97,20 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     // concurrent loader-side write cannot change the batch mid-run.
     PostboxJobConfig Cfg{};
     Cfg = *Config;
+
+    // The loader-owned page is writable. Erase both copies of the master on
+    // every early return, not just the normal path (M1).
+    auto WipeConfigKey = [&]()
+    {
+        PostboxWipe(const_cast<uint8_t*>(Config->Key), sizeof(Config->Key));
+        PostboxWipe(Cfg.Key, sizeof(Cfg.Key));
+    };
+
     uint32_t ConfigError = 0;
     if (!PostboxJobConfigValid(Cfg, &ConfigError))
     {
         PostboxStartFailure = ConfigError ? ConfigError : 40;
+        WipeConfigKey();
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     }
@@ -112,6 +122,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         !Imports.AcquireExitSync || !Imports.ReleaseExitSync || !Imports.CreateTime)
     {
         PostboxStartFailure = 47;
+        WipeConfigKey();
         PostboxWipe(&Imports, sizeof(Imports));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
@@ -120,6 +131,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     if (!PostboxJobLayoutOk(Imports))
     {
         PostboxStartFailure = 49;
+        WipeConfigKey();
         PostboxWipe(&Imports, sizeof(Imports));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
@@ -129,6 +141,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     if (!Current)
     {
         PostboxStartFailure = 47;
+        WipeConfigKey();
         PostboxWipe(&Imports, sizeof(Imports));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
@@ -139,8 +152,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     uint8_t Master[32] = {};
     for (uint32_t i = 0; i < sizeof(Master); ++i)
         Master[i] = Cfg.Key[i];
-    PostboxWipe(const_cast<uint8_t*>(Config->Key), sizeof(Config->Key));
-    PostboxWipe(Cfg.Key, sizeof(Cfg.Key));
+    WipeConfigKey();
 
     pb::PostboxKeys Keys{};
     bool KeysReady = false;

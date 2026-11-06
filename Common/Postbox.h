@@ -552,7 +552,7 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
     if (cfg.Reserved != 0) return fail();
 
     bool keyNonZero = false;
-    for (uint32_t i = 0; i < 16; ++i)
+    for (uint32_t i = 0; i < sizeof(cfg.Key); ++i)
         keyNonZero |= (cfg.Key[i] != 0);
     if (!keyNonZero) return fail();
 
