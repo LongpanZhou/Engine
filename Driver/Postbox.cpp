@@ -1,11 +1,9 @@
-// Postbox command channel: a timer DPC queues a work item; the work item polls a mailbox
-// in the client's own private memory. No section, no handle, no named object, no dedicated
-// thread. Included by main.cpp only when POSTBOX_CHANNEL is defined. The legacy
-// shared-memory channel (Channel.cpp) was removed; the job-only build excludes this file
-// entirely and uses PostboxJobShared.cpp + PostboxJob.cpp.
+// Postbox command channel: a timer DPC queues a work item; the work item polls a
+// mailbox in the client's private memory. No section, handle, named object, or
+// dedicated thread. Included only when POSTBOX_CHANNEL is defined; the job-only
+// build uses PostboxJobShared.cpp + PostboxJob.cpp.
 //
-// See out/research/AC-25_channel.md for the threat model, the alternatives, and the
-// residual artifacts (the armed KTIMER and the transient worker frame).
+// Threat model and residual artifacts: out/research/AC-25_channel.md.
 #ifdef POSTBOX_CHANNEL
 
 #include "../Common/Postbox.h"
@@ -192,7 +190,7 @@ static address g_KeQueryInterruptTime_Raw = 0;
 static address g_MmCopyMemory = 0;
 static address g_MmCopyVirtualMemory_Raw = 0;
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
-// Test-only legacy thread-spoof path. Never compiled into the stealth image.
+// Thread-spoof path; POSTBOX_KEEP_THREAD_SPOOF builds only.
 static address g_PsCreateSystemThread_Raw = 0;
 static address g_ZwClose_Raw = 0;
 static address g_PsLookupThreadByThreadId_Raw = 0;
@@ -279,8 +277,8 @@ struct PostboxImports
 #endif
 
 // NMI-gate imports. Kept in the state page so the NMI build's .data does not
-// carry eight ntoskrnl routine pointers. PostboxNmiInstall runs after the state
-// page exists; PostboxNmiUninstall runs before the page is freed.
+// carry thirteen ntoskrnl routine pointers. PostboxNmiInstall runs after the
+// state page exists; PostboxNmiUninstall runs before the page is freed.
 struct PostboxNmiImports
 {
     uint64_t KeQueryActiveProcessors;
@@ -301,8 +299,8 @@ struct PostboxNmiImports
 };
 
 #ifdef E3_DPC_PROBE
-// Test-only E3 result block. Appended to PostboxState so the shipped layout is
-// unchanged; KD reads it at state+0x308. Magic is "E3TLB001".
+// E3 probe result (E3_DPC_PROBE builds). Appended to PostboxState so the default
+// layout is unchanged; KD reads it at state+0x308. Magic is "E3TLB001".
 struct PostboxE3Result
 {
     uint64_t Magic;
@@ -2578,9 +2576,9 @@ static bool PostboxResolve(address* IpiGenericCallOut)
 
 // Both directions use MmCopyVirtualMemory against the cached client EPROCESS:
 // read = client user VA -> kernel stage, write = kernel stage -> client user VA.
-// The API performs its own attach/exit synchronization, so the poll no longer
-// calls KeStackAttachProcess or PsAcquireProcessExitSynchronization. This keeps
-// the user-half supervisor PTE removed and cuts the driver's explicit CR3 churn.
+// The poll attaches once around the poll body, so the API sees the client as
+// current and skips its internal attach. Exit synchronization is held for the
+// channel lifetime.
 #ifdef STACK_SPOOF
 extern "C" uint64_t g_PostboxPopRspRet = 0;
 extern "C" uint64_t g_PostboxPopRspRetSkip = 0;
@@ -2997,8 +2995,8 @@ static bool PostboxCopy(void* MailboxProcess, address UserVa, void* Buffer,
     if (!Write)
     {
         // Source = client user VA, target = kernel stage, both expressed against
-        // the cached client EPROCESS. MmCopyVirtualMemory performs the attach
-        // internally, so the driver no longer calls KeStackAttachProcess itself.
+        // the cached client EPROCESS. The poll already attached, so
+        // MmCopyVirtualMemory skips its internal attach.
 #ifdef STACK_SPOOF
         Status = PostboxMmCopyVirtualMemorySpoof(
             MailboxProcess, (void*) (uintptr_t) UserVa,
@@ -3138,7 +3136,7 @@ static void PostboxCancel()
 {
     __atomic_store_n(&PostboxRunning, 0, __ATOMIC_RELEASE);
 #ifndef POSTBOX_EVENT_START
-    // The exact-entry product has no timer or DPC objects in the context.
+    // Fallback timer/DPC path: cancel the armed one-shot and flush queued DPCs.
     PostboxCancelTimer(&PostboxCtx(PostboxStatePtr)->Timer);
     PostboxFlushQueuedDpcs();
 #endif
@@ -4461,9 +4459,8 @@ static void PostboxPollAttachedSpoof(void* MailboxProcess)
 }
 
 // Poll entry: the worker uses the cached client EPROCESS; the process exit
-// synchronization is held for the whole channel lifetime. PostboxCopy uses
-// MmCopyVirtualMemory with explicit processes, so the poll does not attach or
-// detach itself.
+// synchronization is held for the whole channel lifetime. The poll attaches once
+// around the poll body and detaches afterwards.
 static void PostboxPoll()
 {
     if (__atomic_load_n(&PostboxPollTeardown, __ATOMIC_ACQUIRE)) return;
@@ -4909,7 +4906,7 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxStatePtr->NmiSanitize.RefreshDeadline = 0;
 #endif
 
-    print(INFO("Postbox: live, pid %u mailbox %p, 4 ms timer"),
+    print(INFO("Postbox: live, pid %u mailbox %p"),
           MailboxPid, (void*) (uintptr_t) PostboxStatePtr->MailboxVa);
     return true;
 }

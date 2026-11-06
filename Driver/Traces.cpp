@@ -2,8 +2,8 @@
 // hardcoded offsets beyond the record layouts. Uses ScanModuleImage, ResolveRipRelative, GetNtoskrnl,
 // EnumerateKProcess and the encoded strings. The fourth (WdFilter) is Defender's own bookkeeping and
 // is the only one that can legitimately have nothing to do on a stripped image.
-// Compiled into both variants: release builds lose print() output, but the cleaners still run from
-// DriverEntry step 0 and DriverExit
+// Compiled only when MANUAL_MAP_ONLY is not defined. Release builds omit print()
+// output, but the cleaners run from DriverEntry and DriverExit.
 
 // Shared helpers
 // ---------------------------------------------------------------------------

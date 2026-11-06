@@ -22,13 +22,15 @@ constexpr auto ExReleaseResourceName = Encode("ExReleaseResourceLite");
 constexpr auto ExFreePoolName = Encode("ExFreePool");
 constexpr auto RtlDeleteElementGenericTableAvlName = Encode("RtlDeleteElementGenericTableAvl");
 
-// Byte signatures that reach the trace globals from the reference 64KernelDriverCleaner (wildcard ?).
-// Stored encoded like every other string; used via Decode(...).data() as a SignatureScan byte string
+// Byte signatures that reach the trace globals (wildcard ?). Stored encoded
+// like every other string; used via Decode(...).data() as a SignatureScan byte
+// string.
 
 // The PiDDB housekeeping list head (nt!PiDDBCacheList), through the block in nt!PiLookupInDDBCache
 // that threads a fresh entry onto the list tail: `lea rdx,[head] / mov rcx,[head->Blink] / cmp
-// [rcx],rdx` — the Rtl InsertTailList shape. Unique in the whole image (verified against the live
-// 19041 kernel) and located in PAGE, which ScanModuleImage searches first
+// [rcx],rdx` — the Rtl InsertTailList shape. Unique in the whole image (verified
+// against the live 19041 kernel) and located in .PAGE, which is searched after
+// .text.
 constexpr auto PiDDBCacheListSignature = EncodeBytes(PatternToBytes(
     "48 8D 15 ? ? ? ? 48 8B 0D ? ? ? ? 48 39 11"));
 

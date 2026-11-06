@@ -314,14 +314,10 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     // #endif
     // }
 
-    // Step 5: remove the PE headers only for a manual map. The normal loader still parses the image
-    // header after DriverEntry returns: IopLoadDriver -> MiFreeDriverInitialization -> MiSnapDriverRange
-    // calls RtlImageNtHeader, and erasing the header here makes that path bugcheck 0x7E (0xC0000005).
-    // A manual map has no loader entry and no IopLoadDriver cleanup, so it is safe to erase.
-    // The mapper zeroes the PE headers in the local image before publishing, so the
-    // mapped header page is already empty. Do not call ErasePeHeader here: it clears
-    // CR0.WP to rewrite an already-zero page, which is a deterministic CR0-write VM
-    // exit and a redundant artifact.
+    // Step 5: do not erase the PE header. The normal loader calls
+    // RtlImageNtHeader after DriverEntry, so erasing it would bugcheck 0x7E. A
+    // manual map is published headerless, so ErasePeHeader would only add a
+    // redundant CR0.WP write.
     print(INFO("DriverEntry: step 5 ErasePeHeader() skipped (mapper publishes headerless)"));
 
     // Step 6: the job-only batch runs inline and returns. No timer, DPC, work

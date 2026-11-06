@@ -1,36 +1,30 @@
-// Constructed-IDT NMI gate for the Postbox build (test-only, default OFF).
+// Constructed-IDT NMI gate (POSTBOX_NMI only; default OFF).
 //
 // The chain path is assembly-only (PostboxNmi.S): no C call, no stack switch,
 // no XMM/FP use on the NMI path; every write is below the entry RSP or to a
 // RIP-relative global. This removes the interrupted-context corruption class
-// that produced 0x3B (0xC0000005) in KiSystemServiceExit. Validated live:
-// 20,007 chained accounted NMIs (HalSendNMI + a registered callback) under a
-// syscall-dense workload, plus 13 detector NMIs during a 60 s gate hold, with
-// no bugcheck; the self-test consumed its own NMI and reported an in-driver
-// RIP.
+// that produced 0x3B (0xC0000005) in KiSystemServiceExit.
 //
-// The gate is still a test-only IDT hook: the IDTR and constructed table are
-// observable, PatchGuard may check the IDT, and CMake keeps POSTBOX_NMI default
-// OFF and forbidden in STEALTH_PROFILE. The product keeps the stock Windows IDT
-// and uses the callback-list sanitizer instead.
+// The gate is an IDT hook: the IDTR and constructed table are observable,
+// PatchGuard may check the IDT, and CMake keeps POSTBOX_NMI default OFF and
+// forbidden in the stealth profile. The default build keeps the stock IDT and
+// uses the callback-list sanitizer.
 //
-// This follows the physmem_remapper reference: save the Windows NMI gate, install
-// a copy of the IDT with vector 2 pointing at an assembly trampoline, and chain
-// every non-self-test NMI back to the original handler with the trap frame intact.
+// Install saves the Windows NMI gate, installs a copy of the IDT with vector 2
+// pointing at an assembly trampoline, and chains every non-self-test NMI back to
+// the original handler with the trap frame intact.
 //
 // The gate is system-wide because a work item can run on any CPU. It is opt-in
-// (POSTBOX_NMI) and is removed by pb_stop / PostboxStop; the fixed image stays
-// mapped, so an in-flight handler can never jump into freed memory.
+// (POSTBOX_NMI) and is removed by PostboxStop; the fixed image stays mapped, so
+// an in-flight handler cannot jump into freed memory.
 //
 // One constructed IDT is shared by every CPU, and the install mask is 64 bits, so
 // the gate supports up to 64 active CPUs in processor group 0 only. Install refuses
 // larger or multi-group systems before the first lidt instead of gating a subset.
 // There is no hot-add support: a CPU that appears after install keeps the stock IDT.
 //
-// What this buys: a self-test can deliver a real NMI without bugchecking Windows,
-// and the count proves the gate/trampoline/stack handling are live. It does NOT
-// hide the driver from an NMI-based sampler: the IDTR, the 4 KiB constructed
-// table, and the gate remain observable. See AC-25/AC-26 for the tradeoff.
+// The self-test proves the gate, trampoline, and stack handling are live; it does
+// not hide the IDTR, the 4 KiB constructed table, or the gate from an NMI sampler.
 
 #ifdef POSTBOX_NMI
 
@@ -95,7 +89,7 @@ using FnKeAddProcessorAffinityEx = void (*)(void*, int32_t);
 using FnKeRegisterNmiCallback = void* (*)(uint8_t (*)(void*, uint8_t), void*);
 using FnKeDeregisterNmiCallback = int32_t (*)(void*);
 
-// Stored in the independent state page (C-01): .data keeps no ntoskrnl routine
+// Stored in the independent state page: .data keeps no ntoskrnl routine
 // pointers for the NMI gate. PostboxNmiInstall runs after PostboxStart created
 // the page; PostboxNmiUninstall runs before PostboxStop frees it.
 #define g_KeQueryActiveProcessors (PostboxStatePtr->NmiImports.KeQueryActiveProcessors)
@@ -280,7 +274,7 @@ static uint8_t PostboxNmiStormCallback(void* Context, uint8_t Handled)
 // Send Count accounted NMIs (HalSendNMI) one CPU at a time, with the self-test
 // flag clear, so the stub chains each one to the Windows handler. This is the
 // detector's known-good pattern (registered callback + per-CPU affinity) and
-// exercises the historical 0x3B path. Returns the number sent.
+// exercises the 0x3B crash path. Returns the number sent.
 uint32_t PostboxNmiStorm(uint32_t Count)
 {
     if (!Count || !__atomic_load_n(&PostboxNmiActive, __ATOMIC_ACQUIRE) ||
