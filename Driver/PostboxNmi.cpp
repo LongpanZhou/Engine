@@ -452,8 +452,6 @@ static bool PostboxNmiAllocState()
     // The 4 KiB IDT is the only session-visible NMI allocation. Prefer page-granular
     // independent pages so it is not a 'Ntfs' BigPool entry during the self-test;
     // fall back to NonPagedPoolNx when the loader did not pass the helpers.
-    PostboxIdt = nullptr;
-    PostboxIdtIndependent = false;
     if (g_MmAllocateIndependentPages && g_MmSetPageProtection && g_MmFreeIndependentPages)
     {
         PostboxIdt = (PostboxIdtGate*) ((FnMmAllocateIndependentPages)
@@ -563,11 +561,6 @@ bool PostboxNmiInstall()
     }
 
     const uint32_t Entries = ((uint32_t) Current.Limit + 1) / 16;
-    if (Entries < 3)
-    {
-        print(ERROR("PostboxNmi: IDT has %u entries"), Entries);
-        return false;
-    }
 
     const PostboxIdtGate* Live = (const PostboxIdtGate*) (uintptr_t) Current.Base;
     const PostboxIdtGate WindowsNmi = Live[2];

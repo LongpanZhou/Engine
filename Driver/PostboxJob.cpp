@@ -94,8 +94,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
     // The config page is kernel memory owned by the loader. Copy it first so a
     // concurrent loader-side write cannot change the batch mid-run.
-    PostboxJobConfig Cfg{};
-    Cfg = *Config;
+    PostboxJobConfig Cfg = *Config;
 
     // The loader-owned page is writable. Erase both copies of the master on
     // every early return, not just the normal path.

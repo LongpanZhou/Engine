@@ -46,7 +46,7 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
     uint64_t* Pde = SelfMapEntry(address((uint64_t) (uintptr_t) Pte));
     uint64_t* Pdpte = SelfMapEntry(address((uint64_t) (uintptr_t) Pde));
     uint64_t* Pml4e = SelfMapEntry(address((uint64_t) (uintptr_t) Pdpte));
-    if (!Pml4e || !Pdpte || !Pde || !Pte) return false;
+    if (!Pml4e || !Pdpte || !Pde) return false;
 
     if (!(*Pml4e & 1) || !(*Pdpte & 1) || !(*Pde & 1)) return false;
     if (*Pdpte & (1ull << 7)) return false;       // 1 GB page
