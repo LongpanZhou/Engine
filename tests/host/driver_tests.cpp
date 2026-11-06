@@ -60,7 +60,6 @@ extern "C" void** __imp_PsLoadedModuleList = &g_HostPsLoadedModuleList;
 #include "../../Driver/Strings.h"
 #include "../../Driver/Locate.cpp"
 #include "../../Driver/Lib/pure.h"
-#include "../../Common/Command.h"
 
 // ---------------------------------------------------------------------------
 // Micro harness
@@ -259,11 +258,6 @@ static void TestSignatureScan()
     // SignatureScan's runtime contract: the caller passes the DECODED signature
     // bytes (PatternToBytes output), not the textual pattern — the scan path
     // treats each character as a byte of the compared pattern.
-    auto Parse = [](auto&& text) {
-        auto decoded = PatternToBytes(text);
-        return decoded;
-    };
-
     // synthetic buffer with two matches of the same signature
     const unsigned char buf[] = {0x10, 0xA9, 0x4A, 0x11, 0x22, 0x60,
                                  0x55, 0x4A, 0x11, 0x22, 0x60};
@@ -271,66 +265,66 @@ static void TestSignatureScan()
     const void* End = buf + sizeof(buf);
 
     {
-        const auto sig = Parse("4A 11 22 60");
+        const auto sig = PatternToBytes("4A 11 22 60");
         const auto hit = SignatureScan(Start, End, sig.data(), sig.Length);
         CHECK(hit == reinterpret_cast<const void*>(buf + 2));  // leftmost, not 7
     }
     {
-        const auto sig = Parse("10 A9 4A 11");
+        const auto sig = PatternToBytes("10 A9 4A 11");
         const auto hit = SignatureScan(Start, End, sig.data(), sig.Length);
         CHECK(hit == Start);
     }
     {
-        const auto sig = Parse("?? 11 ?? 60");
+        const auto sig = PatternToBytes("?? 11 ?? 60");
         const auto hit = SignatureScan(Start, End, sig.data(), sig.Length);
         CHECK(hit == buf + 2);
     }
     {
         // all-wildcard matches the very first position (First == size)
-        const auto sig = Parse("?? ?? ?? ??");
+        const auto sig = PatternToBytes("?? ?? ?? ??");
         CHECK(sig.Length == 4);
         const auto hit = SignatureScan(Start, End, sig.data(), sig.Length);
         CHECK(hit == Start);
     }
     {
         // first-byte reject: the anchor byte appears at 6 exactly
-        const auto sig = Parse("55 4A 11 22");
+        const auto sig = PatternToBytes("55 4A 11 22");
         const auto hit = SignatureScan(Start, End, sig.data(), sig.Length);
         CHECK(hit == buf + 6);
     }
     {
-        const auto sig = Parse("77 88 99 AA");
+        const auto sig = PatternToBytes("77 88 99 AA");
         CHECK(SignatureScan(Start, End, sig.data(), sig.Length) == nullptr);
     }
     {
         // range shorter than the signature (the wrap guard)
-        const auto sig = Parse("4A 11 22 60");
+        const auto sig = PatternToBytes("4A 11 22 60");
         CHECK(SignatureScan(Start, buf + 3, sig.data(), sig.Length) == nullptr);
     }
     {
-        const auto sig = Parse("4A 11 22 60");
+        const auto sig = PatternToBytes("4A 11 22 60");
         CHECK(SignatureScan(Start, End, "", 0) == nullptr);       // empty -> reject
     }
     {
-        const auto sig = Parse("4A 11 22 60");
+        const auto sig = PatternToBytes("4A 11 22 60");
         CHECK(SignatureScan(nullptr, End, sig.data(), sig.Length) == nullptr);
     }
 
     // boundary cases
     {
         // exact-size range (End == Start + size) still matches at Start
-        const auto sig = Parse("10 A9 4A 11");
+        const auto sig = PatternToBytes("10 A9 4A 11");
         CHECK(SignatureScan(Start, buf + sig.Length, sig.data(), sig.Length) == Start);
     }
     {
         // reversed range: End < Start. The product has no explicit reject; the
         // loop simply never executes (documented here so a future guard change
         // is visible).
-        const auto sig = Parse("4A 11 22 60");
+        const auto sig = PatternToBytes("4A 11 22 60");
         CHECK(SignatureScan(buf + 3, buf, sig.data(), sig.Length) == nullptr);
     }
     {
-        const auto sig = Parse("4A 11 22 60");
+        const auto sig = PatternToBytes("4A 11 22 60");
         CHECK(SignatureScan(Start, nullptr, sig.data(), sig.Length) == nullptr);
         CHECK(SignatureScan(Start, End, nullptr, 4) == nullptr);
     }
@@ -568,8 +562,7 @@ static void TestStringsHeader()
 }
 
 // ===========================================================================
-// 4. Lib/pure.h + Common/Command.h — kernel-side pure helpers and the
-//    shared-memory channel ABI
+// 4. Lib/pure.h — kernel-side pure helpers
 // ===========================================================================
 
 static void TestWideEqualsIgnoreCase()
@@ -597,29 +590,6 @@ static void TestIsObjectKernelPointer()
     CHECK(!IsObjectKernelPointer(0));
 }
 
-static void TestChannelHeaderAbi()
-{
-    CHECK(sizeof(ChannelHeader) == 0x30);
-    CHECK(offsetof(ChannelHeader, Magic) == 0x00);
-    CHECK(offsetof(ChannelHeader, Sequence) == 0x04);
-    CHECK(offsetof(ChannelHeader, Ack) == 0x08);
-    CHECK(offsetof(ChannelHeader, Status) == 0x0C);
-    CHECK(offsetof(ChannelHeader, Op) == 0x10);
-    CHECK(offsetof(ChannelHeader, TargetPid) == 0x14);
-    CHECK(offsetof(ChannelHeader, Size) == 0x18);
-    CHECK(offsetof(ChannelHeader, Reserved) == 0x1C);
-    CHECK(offsetof(ChannelHeader, RemoteAddress) == 0x20);
-    CHECK(offsetof(ChannelHeader, Heartbeat) == 0x28);
-
-    CHECK(ChannelMagic == 0x31494345);          // "ECI1"
-    CHECK(ChannelBytes == 0x100000);
-    CHECK(ChannelDataAt == 0x40);
-    CHECK(ChannelDataMax == 0xFFFC0);
-    CHECK(static_cast<uint32_t>(op_ping) == 1);
-    CHECK(static_cast<uint32_t>(op_read) == 2);
-    CHECK(static_cast<uint32_t>(op_write) == 3);
-}
-
 // ===========================================================================
 // harness
 // ===========================================================================
@@ -643,7 +613,6 @@ static void RunDriverUnitTests()
 
     TestWideEqualsIgnoreCase();
     TestIsObjectKernelPointer();
-    TestChannelHeaderAbi();
 }
 
 int main()

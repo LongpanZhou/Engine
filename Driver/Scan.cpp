@@ -144,21 +144,11 @@ static bool Matches(const char *Current, const char *Signature,
     return true;
 }
 
-// Per-scan address dumps are debug-only noise on a normal load; flip this when a signature miss needs
-// the exact range that was searched
-constexpr bool VerboseScan = false;
-
 // Signature scan over a range. This is intentionally quiet: ScanModuleImage tries .text and then
 // .PAGE and logs one result after all section attempts are done
 address SignatureScan(const void *StartAddress, const void *EndAddress, const char *Signature,
                       size_t Size, const uint8_t *Wildcards = nullptr)
 {
-    if constexpr (VerboseScan)
-    {
-        print(INFO("Start Address: %p"), StartAddress);
-        print(INFO("End Address: %p"), EndAddress);
-        print(INFO("Signature Address: %p"), Signature);
-    }
     size_t size = Size;
 
     // Nothing to search: a missing range, or one shorter than the signature (the bound below would wrap)

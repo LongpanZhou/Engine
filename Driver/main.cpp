@@ -43,14 +43,6 @@ extern "C" void (*__CTOR_LIST__[2])() = {nullptr, nullptr};
 #ifndef MANUAL_MAP_ONLY
 win::ntstatus DriverExit(win::DRIVER_OBJECT* DriverObject)
 {
-#ifdef MANUAL_MAP_ONLY
-    // The Postbox build is manual-map only: stop the timer/work item and unlink the
-    // map table. There is no loader entry, no object to unhide, and no PE header to
-    // restore; the mapper publishes the image headerless.
-    PostboxStop();
-    UnlinkMapTable();
-    return win::ntstatus::success;
-#else
     const bool ManualMapped = !DriverObject || !DriverObject->DriverSection;
 
     // Stop the persistent Postbox channel before the image is released.
@@ -97,7 +89,6 @@ win::ntstatus DriverExit(win::DRIVER_OBJECT* DriverObject)
         ((_KLDR_DATA_TABLE_ENTRY*) DriverObject->DriverSection)->BaseDllName.Length = 0;
 
     return win::ntstatus::success;
-#endif
 }
 #endif // MANUAL_MAP_ONLY
 
@@ -290,22 +281,6 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     if (DriverObject && !UnlinkDriverFromModuleList(DriverObject))
         print(ERROR("DriverEntry: UnlinkDriverFromModuleList failed, driver may still be visible"));
 #endif
-
-    // Hide the driver object itself, so \Driver walks see neither the module nor the object.
-    // TEMPORARY: disabled while testing SCM status. Leaving the object in \Driver lets SCM report
-    // the service as RUNNING. Restore this block when object hiding is required.
-    // if (DriverObject)
-    // {
-    //     print(INFO("DriverEntry: step 4 HideDriverObject()"));
-    //     bool Hidden = HideDriverObject(DriverObject);
-    //     if (!Hidden)
-    //         print(ERROR("DriverEntry: HideDriverObject failed, driver object may remain visible"));
-    //
-    // #ifdef DEBUG
-    //     if (Hidden && !VerifyHideDriverObject(DriverObject, true))
-    //         print(ERROR("DriverEntry: step 4 hide verification failed"));
-    // #endif
-    // }
 
     // Step 5: do not erase the PE header. The normal loader calls
     // RtlImageNtHeader after DriverEntry, so erasing it would bugcheck 0x7E. A

@@ -43,7 +43,6 @@ code is the product source, not a copy.
 | `Strings.h` — encoded names + pattern table | decoded names equal the plaintext (`ntoskrnl.exe`, `PAGE`, `.text`, `ci.dll`, `WdFilter.sys`); pinned pattern lengths (PiDDBCacheList 17, PiDDBCacheTable 15, MmUnloadedDrivers 10, MmLastUnloadedDriver 9, PteBase 13, PfnPteAddress 18); every pattern nonzero/≤64 and free of a literal `0x3F` (wildcard-collision guard) |
 | `Lib/pure.h` — `WideEqualsIgnoreCase` | case-folded match (`Ci.dll` vs `ci.DLL`), B must end exactly at Count, A must not end early, empty strings |
 | `Lib/pure.h` — `IsObjectKernelPointer` | `0xFFFF800000000000` floor accepted, `0xFFFF7FFF…`/user VA/0 rejected |
-| `Common/Command.h` — `ChannelHeader` | size 0x30, all field offsets, `ChannelMagic` `0x31494345`, section/data constants (`ChannelDataMax` 0xFFFC0), op values |
 | `Scan.cpp` — string helpers | `StringLength`, `StringEquals` (case-sensitive + prefix cases), `BytesEqual` (null/0), `WideStringLength`, `WideStringEquals` (byte compare + prefix cases) |
 
 **Documented quirks pinned by the tests:**
@@ -124,7 +123,6 @@ builds compile both the calls and the functions out.
 | `VerifyPageProtection` (`Postbox.cpp`) | inside `ProtectImageSections` | re-reads each page's PTE after `SetPageProtection` and requires Present + the requested W/NX bits |
 | `VerifyModuleListRoundTrip` (`Hide.cpp`) | DriverEntry step 2.5 (SCM profile) | the loader entry is in `PsLoadedModuleList`, `UnlinkDriverFromModuleList` removes it, `RelinkDriverIntoModuleList` restores it |
 | `VerifyPeHeaderRoundTrip` (`Hide.cpp`) | step 2.6 | `ErasePeHeader` removes MZ/PE, `VerifyPeHeaderRemoved` confirms, `RestorePeHeader` restores MZ and the NT signature |
-| `VerifyChannelHeader` / `VerifyChannelLoopback` (`Channel.cpp`) | step 1.5 (default-channel profile) | section mapping, `ChannelMagic`, and a ping through the worker thread (Ack == Seq, Heartbeat +1, Status 0) |
 | `VerifyEmptyTraceState` (`Traces.cpp`) | step 2.7 (SCM profile) | a second clear pass over the already-empty PiDDB / MmUnloadedDrivers / CI hash-bucket / WdFilter state succeeds and the verifiers find no record naming this driver |
 | `VerifyPostboxRequestAuth` (`Postbox.cpp`) | step 6.5 | live keys/session: a sealed request's tag is stable and accepted; tampered body/header and wrong session/seq/nonce are rejected; the sealed header/body open back to the wire values; `pb_read` does not cover the body; the poll's sequence arithmetic accepts only `Ahead == 1`, including the `0xFFFFFFFF -> 0` wrap |
 | `VerifyPostboxRespondTag` (`Postbox.cpp`) | step 6.5 | `PostboxRespond`'s tag composition verifies client-side from the published header; `Ack == Seq`; status, ack and body are covered; request/response domains do not collide |
@@ -161,8 +159,8 @@ reaper armed, and the target stayed alive — no fault. `PostboxFreeState` /
 quiesces.
 
 The SCM/default-channel self-tests (`VerifyModuleListRoundTrip`,
-`VerifyPeHeaderRoundTrip`, `VerifyChannelHeader/Loopback`,
-`VerifyEmptyTraceState`) compile in the default-channel DEBUG driver
+`VerifyPeHeaderRoundTrip`, `VerifyEmptyTraceState`) compile in the
+default-channel DEBUG driver
 (`-DPOSTBOX_CHANNEL=OFF -DDEBUG_BUILD=ON`, signed with `TestSign.pfx`).
 
 SCM execution is blocked by the clone, not by the tests. Test signing was enabled
@@ -173,7 +171,7 @@ returns **487 (ERROR_INVALID_ADDRESS)** with no `DriverEntry` DbgPrint and no
 CodeIntegrity block event. The **known-good release SCM driver**
 (`build-nohook-release\Driver.sys`) fails identically on the same clone, so the
 guest itself cannot load SCM kernel drivers (it is a manual-map lab image).
-Those four self-tests are compile-verified; the Postbox-profile self-tests above
+Those three self-tests are compile-verified; the Postbox-profile self-tests above
 were executed on the clone.
 
 ## Product bugs / findings surfaced by the tests and the review

@@ -159,8 +159,6 @@ static address g_ExQueueWorkItem_Raw = 0;
 static address g_PsLookupProcessByProcessId_Raw = 0;
 static address g_ObDereferenceObject_Raw = 0;
 static address g_KeDelayExecutionThread_Raw = 0;
-static address g_KeStackAttachProcess = 0;
-static address g_KeUnstackDetachProcess = 0;
 static address g_PsAcquireProcessExitSynchronization_Raw = 0;
 static address g_PsReleaseProcessExitSynchronization_Raw = 0;
 static address g_KeStackAttachProcess_Raw = 0;
@@ -1122,27 +1120,6 @@ struct PostboxNmiSection
     uint64_t Va;
     uint64_t Size;
 };
-
-// Name matcher kept alongside the NMI-sanitizers' module-stem matching; the active
-// paths use the separator-normalized variant below. The attribute silences the
-// unused-function analyzer without removing the helper from the sanitizer set.
-[[maybe_unused]] static bool PostboxNmiNameEquals(const _UNICODE_STRING& Name, const char* Expected)
-{
-    if (!Name.Buffer || (Name.Length & 1)) return false;
-    const size_t Len = Name.Length / sizeof(wchar_t);
-    size_t ExpLen = 0;
-    while (Expected[ExpLen]) ++ExpLen;
-    if (Len != ExpLen) return false;
-    for (size_t i = 0; i < Len; ++i)
-    {
-        wchar_t A = Name.Buffer[i];
-        char B = Expected[i];
-        if (A >= L'A' && A <= L'Z') A += 32;
-        if (B >= 'A' && B <= 'Z') B += 32;
-        if (A != (wchar_t) B) return false;
-    }
-    return true;
-}
 
 // The detector's KLDR BaseDllName varies by build/path: nmi_callback_handler,
 // nmi-callback-handler.sys, etc. Normalize separators and match the stem. The
@@ -2575,14 +2552,6 @@ static bool PostboxResolve(address* IpiGenericCallOut)
         volatile char* p = EncodedNames[i].Bytes;
         for (uint32_t j = 0; j < sizeof(EncodedNames[i].Bytes); ++j) p[j] = 0;
     }
-#ifdef POSTBOX_EVENT_START
-    // Debug/robustness: re-assert the new raw after the encoded-name wipe and
-    // print both the value and the image .data address.
-    g_PsTerminateSystemThread_Raw = Functions[ImportCount - 1];
-    print(INFO("Postbox: post-wipe PsTerminate raw %p at %p"),
-          (void*) g_PsTerminateSystemThread_Raw, &g_PsTerminateSystemThread_Raw);
-#endif
-
     PostboxResolved = true;
     return true;
 }
@@ -2778,19 +2747,6 @@ static void PostboxDereferenceObject(void* Object)
     ((FnObDereferenceObject) g_ObDereferenceObject)(Object);
 }
 
-// Wrapper-set parity: no shipped path calls it today (the NMI probe paths it was written
-// for allocate through other ties). Kept deliberately; the attribute silences the
-// unused-function analyzer without detaching the wrapper from its import.
-[[maybe_unused]] static void* PostboxAllocatePool(uint32_t PoolType, size_t Size, uint32_t Tag)
-{
-#ifdef STACK_SPOOF
-    if (g_PostboxApiShadow && g_ExAllocatePoolWithTag)
-        return (void*) (uintptr_t) PostboxSpoofInvoke<uint64_t>(
-            (uint64_t) g_ExAllocatePoolWithTag, PoolType, Size, Tag);
-#endif
-    return ((FnExAllocatePoolWithTag) g_ExAllocatePoolWithTag)(PoolType, Size, Tag);
-}
-
 static void PostboxFreePool(void* Base)
 {
 #ifdef STACK_SPOOF
@@ -2947,20 +2903,6 @@ static void PostboxCloseEventThread(void* Handle)
     }
 #endif
     ((FnKeInitializeDpc) g_KeInitializeDpc)(Dpc, Routine, Context);
-}
-
-// Direct raw casts handle the shipped allocation paths; the wrapper stays for the test
-// builds' spoof parity. The attribute silences the unused-function analyzer there.
-[[maybe_unused]] static void* PostboxAllocateIndependentPages(size_t Size, uint32_t Arg2, uint32_t Arg3,
-                                             uint32_t Arg4)
-{
-#ifdef STACK_SPOOF
-    if (g_PostboxApiShadow && g_MmAllocateIndependentPages)
-        return (void*) (uintptr_t) PostboxSpoofInvoke<uint64_t>(
-            (uint64_t) g_MmAllocateIndependentPages, Size, Arg2, Arg3, Arg4);
-#endif
-    return ((FnMmAllocateIndependentPages) g_MmAllocateIndependentPages)(
-        Size, Arg2, Arg3, Arg4);
 }
 
 static uint8_t PostboxSetPageProtection(void* Addr, size_t Size, uint32_t Protect)
