@@ -111,9 +111,7 @@ test output.
 
 The kernel-only paths cannot run on the host, so they are covered by DEBUG-only
 self-tests following the existing `VerifyPteBase`/`VerifyMemory` pattern. Release
-builds compile both the calls and the functions out — verified by rebuilding the
-release `Driver.sys` after adding them (current FNV `0xd7f3851abb222280`, SHA-256
-`bf6b48985ad948b705e804988fad734a3d2910521e1a8483d894d29c29787d0b`).
+builds compile both the calls and the functions out.
 
 | Self-test | Call site | What it pins |
 |---|---|---|
@@ -158,10 +156,9 @@ a loader built for the DEBUG driver's FNV. DbgPrint output confirmed:
 
 The client's full protocol then passed (ping, read, write, negative read/write,
 bulk write/read, 3 s hold). After the hold the driver stopped, the self-free
-reaper armed, and the target stayed alive — no fault. The earlier timeout run
-exposed the `RIP=0` crash below; the fix is in `PostboxFreeState`/
-`PostboxReaperPrepare` (the stack-spoof shadow was being freed from inside the
-spoofed worker).
+reaper armed, and the target stayed alive — no fault. `PostboxFreeState` /
+`PostboxReaperPrepare` free the stack-spoof shadow only after the spoofed worker
+quiesces.
 
 The SCM/default-channel self-tests (`VerifyModuleListRoundTrip`,
 `VerifyPeHeaderRoundTrip`, `VerifyChannelHeader/Loopback`,
