@@ -58,7 +58,7 @@ static bool RandomBytes(void* Buffer, size_t Size)
 // session keys are already derived, so the client keeps working if the loader was
 // fast.
 #ifdef POSTBOX_PRODUCT
-// DV-46: the product client is a windowless GUI binary. No console/diagnostic
+// The product client is a windowless GUI binary. No console/diagnostic
 // strings are linked and no inherited std handle is written.
 #define PB_PRINTF(...) ((void) 0)
 #define PB_FLUSH() ((void) 0)
@@ -75,7 +75,7 @@ static ULONGLONG g_HandoffWipeAt = 0;
 static ULONGLONG g_HandoffPublishedAt = 0;
 constexpr ULONGLONG HandoffKeyGraceMs = 60000;
 
-// DV-37: the mailbox is only the sealed 0x48 control block. The body lives in
+// The mailbox is only the sealed 0x48 control block. The body lives in
 // the client's existing image .bss, not in a dedicated private VAD. Callers can
 // later pass their own buffers through Submit's body pointer.
 static PostboxHeader g_Header;
@@ -116,15 +116,14 @@ static bool CreateHandoffSection(const PostboxSectionHandoff& Handoff)
 // meaningful inside the child's inherited handle table; the command line does
 // not carry a name or a capability that another process can use.
 //
-// Std-handle plumbing (0x3B-before-main fix, see README "unusable console handle"):
-// the restricted handle list used to hand the child nothing but the section, which
-// leaves the console-subsystem loader without valid std handles and with a broken
-// console attach state, faulting 0x3B in KiRestoreDebugRegisterState/KiSystemServiceExit
-// before or around main(). The client's own redirected std handles (valid file or
-// console handles under any parent) are marked inheritable, added to the handle-list
-// restriction, and passed via STARTF_USESTDHANDLES so the CRT init is grounded. The
-// GUI loader needs no console, so this is transparent for it; its evidence lines
-// simply start reaching the redirected stdout as well.
+// Std-handle plumbing: a restricted handle list containing only the section
+// leaves the console-subsystem loader without valid std handles and with a
+// broken console attach state, faulting 0x3B in KiRestoreDebugRegisterState/
+// KiSystemServiceExit before or around main(). The client's redirected std
+// handles (valid file or console handles under any parent) are marked
+// inheritable, added to the handle-list restriction, and passed via
+// STARTF_USESTDHANDLES so CRT init is grounded. The GUI loader needs no console;
+// its evidence lines reach the redirected stdout.
 static bool StartLoader(HANDLE Section, const ClientOptions& Options)
 {
     if (!Section || !Options.LoaderPath || !Options.LoaderArgs)
@@ -132,7 +131,7 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
 
     char CommandLine[2048] = {};
 #ifdef POSTBOX_PRODUCT
-    // DV-46: no protocol argv. The section handle travels in the inherited
+    // No protocol argv. The section handle travels in the inherited
     // standard-input slot.
     const int Written = std::snprintf(CommandLine, sizeof(CommandLine),
                                       "\"%s\"", Options.LoaderPath);
@@ -332,7 +331,7 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     const uint32_t Seq = (SeqOverride != 0) ? SeqOverride : ++S.Sequence;
     const uint64_t Nonce = ++S.Nonce;
 
-    // DV-35/DV-47: the whole 0x48 control block is sealed. Fill a local
+    // The whole 0x48 control block is sealed. Fill a local
     // plaintext, encrypt Seq..BufferVa (0x38 bytes), MAC ciphertext+body, then
     // publish the sealed block. No plaintext Seq/Ack/Status is visible.
     PostboxHeader Req{};
@@ -486,8 +485,8 @@ int PostboxClientMain(int argc, char** argv)
     ClientOptions Options{};
     Options.LoaderPath = "mapload.exe";
 #ifdef POSTBOX_PRODUCT
-    // DV-46: no protocol argv in the product. The loader discovers the
-    // inherited handoff section through its standard-input handle.
+    // No protocol argv in the product. The loader discovers the inherited
+    // handoff section through its standard-input handle.
     Options.LoaderArgs = "";
     (void) argc;
     (void) argv;
@@ -499,9 +498,9 @@ int PostboxClientMain(int argc, char** argv)
         return 1;
 #endif
 
-    // DV-37: no dedicated mailbox VAD, guard pages, or pad VAD. The control
-    // block and body live in the client image's own .bss. The driver is given
-    // the small control-block VA and the body VA per request.
+    // No dedicated mailbox VAD, guard pages, or pad VAD. The control block and
+    // body live in the client image's own .bss. The driver is given the small
+    // control-block VA and the body VA per request.
     PostboxHeader* Header = &g_Header;
     uint8_t* Data = g_Data;
     std::memset(Header, 0, sizeof(*Header));
@@ -616,8 +615,8 @@ int PostboxClientMain(int argc, char** argv)
     }
 
 #ifdef POSTBOX_SELFTEST
-    // The functional self-test is a test-client build, not the product client.
-    // Compiling it out removes the fixed constants, invalid accesses, and test
+    // The functional self-test is compiled only into the explicit test client.
+    // Compiling it out removes fixed constants, invalid accesses, and test
     // strings from a shipping binary.
     if (Options.SelfTest)
     {

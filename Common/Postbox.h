@@ -26,7 +26,7 @@ constexpr uint64_t POSTBOX_BUILD_HASH = 0x9061d574d28ac4b2ull;   // FNV-1a of Dr
 // The opt-in POSTBOX_NMI build adds a constructed-IDT NMI gate (Driver/PostboxNmi.*)
 // and the pb_nmi op; it does not change the mailbox or config layout.
 
-// DV-35/DV-37/DV-47: the mailbox is only the sealed control block.  The body
+// The mailbox is only the sealed control block. The body
 // is transferred through a caller-owned buffer named by PostboxHeader.BufferVa.
 constexpr uint32_t PostboxDataMax = 0x3FC0;          // max body bytes per request (16 KiB - 0x40)
 constexpr uint32_t PostboxDataAt = 0x48;             // control block size
@@ -93,7 +93,7 @@ struct PostboxNmiStatus
     uint64_t PsLoadedModuleList;
     uint64_t ApcNeutralized;
     uint64_t ThreadStartSpoofed;
-    // T0+ probe evidence: live KDPC fields and the detached DPC entry.
+    // probe evidence: live KDPC fields and the detached DPC entry.
     uint64_t DpcDeferredRoutine;
     uint64_t DpcDeferredContext;
     uint64_t DpcEntry;
@@ -391,8 +391,8 @@ inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
     return InRange && BufferRange && !OverlapsHeader && !BufferOverlapsHeader;
 }
 
-// Legacy test overload: the pre-DV-37 API had no separate body VA. Use a
-// harmless user buffer so the target/mailbox checks remain the ones under test.
+// Legacy test overload: the API without a separate body VA. Use a harmless
+// user buffer so the target/mailbox checks remain the ones under test.
 inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
                                   uint64_t MailboxVa, uint32_t StageBytes)
 {

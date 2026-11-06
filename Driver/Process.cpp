@@ -178,7 +178,7 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
     return nullptr;
 }
 
-// DV-57: runtime layout check for the EPROCESS/PEB fields the driver reads.
+// Runtime layout check for the EPROCESS/PEB fields the driver reads.
 // The static asserts in structs.h pin the compile-time offsets; this check
 // proves the live System process matches the same layout before any walk.
 // The job-only build performs the equivalent check from its loader-provided

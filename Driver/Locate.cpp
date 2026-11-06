@@ -25,7 +25,7 @@ static address ScanModuleImageSections(address Base, const char *Sig, size_t Siz
         return nullptr;
     }
 
-    // DV-60: scan the normal code section first. .PAGE is the paged/rare
+    // scan the normal code section first. .PAGE is the paged/rare
     // fallback; putting it first can match a stale paged copy before .text.
     address Match = SectionScan(Base, Decode(TextSectionName).data(), Sig, Size, Wildcards);
     if (!Match)

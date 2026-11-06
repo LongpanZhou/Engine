@@ -66,7 +66,7 @@ static_assert(offsetof(PostboxStartSwitch, Source) == 0x20, "start switch source
 static_assert(offsetof(PostboxStartSwitch, Count) == 0x30, "start switch count moved");
 static_assert(offsetof(PostboxStartSwitch, Target) == 0x38, "start switch target moved");
 
-// T0+: detached work-item context. The WORK_QUEUE_ITEM lives in a normal
+// Detached work-item context. The WORK_QUEUE_ITEM lives in a normal
 // nonpaged pool block, not the state page. The DPC routine is the real nt
 // PfSnPowerBoostDpc, which queues the item at DeferredContext+0x88; the item's
 // WorkerRoutine is an nt `jmp [rcx]` thunk and [Context] is the mapped entry.
@@ -421,7 +421,7 @@ struct PostboxState
     uint32_t AuthFailures;
     bool StageIndependent;
     PostboxImports Imports;
-    // DV-18: one nt-base anchor for the 32-bit RVA import table. Kept outside
+    // one nt-base anchor for the 32-bit RVA import table. Kept outside
     // Caches so the reaper can still resolve teardown helpers after
     // PostboxFreeState wipes the cache copies. The pads preserve the historical
     // state-page offsets, including E3 at 0x308.
@@ -485,7 +485,7 @@ PostboxMemCaches* PostboxGetMemCaches()
     return PostboxStatePtr ? &PostboxStatePtr->Caches : nullptr;
 }
 
-// DV-18: the resident import table stores 32-bit RVAs, not a contiguous array
+// The resident import table stores 32-bit RVAs, not a contiguous array
 // of kernel pointers. ImportBase lives in the KFWk block after start; the
 // state-page copy is used only during early start and then zeroed.
 static uint64_t PostboxImportBase(const PostboxState* S)
@@ -2146,7 +2146,7 @@ static bool PostboxNmiSanitizeInit(PostboxState* S, uint64_t ImageBase, uint64_t
 #ifndef POSTBOX_NMI_ALLOW_MAPPED_CALLBACK
     // Fail closed: the only available callback routine is mapped image code.
     // Registering it would leave an unbacked pointer in KiNmiCallbackListHead,
-    // which is a direct DV-72 fingerprint. Leave Ready=0 so the PASSIVE worker
+    // which is a direct fingerprint. Leave Ready=0 so the PASSIVE worker
     // never retries activation and no KNMI node is created.
     return true;
 #else
@@ -3048,7 +3048,7 @@ static bool PostboxStackProbeRun(void* MailboxProcess, address DataVa,
 {
     if (!Out) return false;
     // A real kernel stack walk reads the return-address slots of the active
-    // frames. DV-18 per-call frames are not enumerable from the state page, so
+    // frames. Per-call frames are not enumerable from the state page, so
     // the explicit return-slot walk below is empty; the raw scan still records
     // any mapped qword in the live frame window.
     const uint64_t NtBaseW = PostboxStatePtr->NmiSanitize.NtBase;
@@ -3057,7 +3057,7 @@ static bool PostboxStackProbeRun(void* MailboxProcess, address DataVa,
     uint64_t WalkHits = 0;
     uint64_t Frames = 0;
     uint64_t WalkValues[4] = {};
-    // DV-18: frames are per-call stack frames, not enumerable from the state
+    // frames are per-call stack frames, not enumerable from the state
     // page. The return-slot walk is empty; the raw scan below still runs.
     const uint64_t* ShadowRsp = nullptr;
     const uint64_t Depth = 0;
@@ -3332,7 +3332,7 @@ static void PostboxFreeStage()
 // owns a stack frame and the worker is already quiesced. Idempotent.
 static void PostboxFreeShadow()
 {
-    // DV-18: no resident arrays. Each call owns a stack frame; only the
+    // no resident arrays. Each call owns a stack frame; only the
     // gadget selector and the active flag need clearing.
     g_PostboxShadowActive = 0;
     g_PostboxShadowJumpGadget = 0;
@@ -3659,7 +3659,7 @@ extern "C" void PostboxEventLoop()
     if (!S || !Ctx) return;
     Ctx->EventThread = 1;
 #ifdef STACK_SPOOF
-    // DV-18 per-call stack frames: no resident shadow state page is required.
+    // per-call stack frames: no resident shadow state page is required.
     const bool SpoofReady = g_PostboxShadowJumpGadget && g_PostboxPopRspRetSkip;
     g_PostboxApiShadow = SpoofReady ? 1 : 0;
 #endif
@@ -3883,7 +3883,7 @@ extern "C" void PostboxWorkRoutine(void*)
     // The worker runs at PASSIVE_LEVEL and owns the shadow stack. Enable the
     // per-API wrappers only here; the DPC path keeps its direct calls and can
     // interrupt this worker without reusing the shadow area.
-    // DV-18 per-call stack frames: no resident shadow state page is required.
+    // per-call stack frames: no resident shadow state page is required.
     const bool SpoofReady = g_PostboxShadowJumpGadget && g_PostboxPopRspRetSkip;
     g_PostboxApiShadow = SpoofReady ? 1 : 0;
 #endif
@@ -3966,7 +3966,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         return;
     }
 
-    // DV-35/DV-47: the whole control block is sealed, so the sequence cannot
+    // the whole control block is sealed, so the sequence cannot
     // be read before decryption. Try the expected request nonce first; a
     // same-Seq idle response is opened with the last nonce below.
     PostboxHeader Plain = Sealed;
@@ -4576,7 +4576,7 @@ bool PostboxStart(const PostboxConfig* Config)
     // C-01: move the pre-protection ntoskrnl/PTE/Pfn caches into the state page
     // and clear their .data slots before any later lookup runs.
     MemAdoptCaches(&PostboxStatePtr->Caches);
-    // DV-18: single nt-base anchor for the RVA import table. Kept outside
+    // single nt-base anchor for the RVA import table. Kept outside
     // Caches because PostboxFreeState wipes the cache copy while the reaper
     // still needs to resolve teardown helpers.
     PostboxStatePtr->ImportBase = PostboxStatePtr->Caches.Ntoskrnl;
@@ -4777,7 +4777,7 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxWipe(PostboxStatePtr->Stage, StageAllocBytes);
 
 #ifdef STACK_SPOOF
-    // DV-18: each spoofed call builds a private stack frame. The old 64 KiB
+    // each spoofed call builds a private stack frame. The old 64 KiB
     // NonPagedPoolNx SBPx block and the state-page shadow arrays are gone; only
     // the nt jump-gadget selector remains.
     {

@@ -348,7 +348,7 @@ static void TestSealOpenHeaderAndBody()
     CHECK(pb::OpenRequestBody(body, sizeof(body), keys, sessionId, nonce64));
     CHECK(memcmp(body, plain, sizeof(body)) == 0);
 
-    // DV-35/DV-47: the whole 0x38-byte control plaintext is sealed; only the
+    // the whole 0x38-byte control plaintext is sealed; only the
     // 16-byte tag at 0x38..0x47 stays in the clear.
     uint8_t header[pb::kHeaderBytes];
     for (uint32_t i = 0; i < sizeof(header); ++i) header[i] = static_cast<uint8_t>(i * 3 + 1);

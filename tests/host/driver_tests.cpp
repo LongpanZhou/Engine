@@ -240,7 +240,7 @@ static void TestPatternToBytes()
     CHECK(static_cast<unsigned char>(p4.Bytes[0]) == 0xFF);
     CHECK(!p4.Valid);                              // '?' is not a hex nibble
 
-    // DV-60: invalid hex and a short token must set Valid=false, and the
+    // invalid hex and a short token must set Valid=false, and the
     // ScanModuleImage runtime guard must reject them.
     auto bad = PatternToBytes("GG");
     CHECK(!bad.Valid);
