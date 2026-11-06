@@ -118,8 +118,6 @@ using FnPsGetProcessCreateTimeQuadPart = int64_t (*)(void*);
 using FnPsGetCurrentProcess = void* (*)();
 using FnExAllocatePoolWithTag = void* (*)(uint32_t, size_t, uint32_t);
 using FnExFreePool = void (*)(void*);
-using FnKeEnterCriticalRegion = void (*)();
-using FnKeLeaveCriticalRegion = void (*)();
 using FnMmAllocateIndependentPages = void* (*)(size_t Size, uint32_t Arg2,
                                                uint32_t Arg3, uint32_t Arg4);
 using FnMmSetPageProtection = uint8_t (*)(void* Addr, size_t Size, uint32_t Protect);
@@ -168,8 +166,6 @@ static address g_ExFreePool_Raw = 0;
 static address g_MmAllocateIndependentPages_Raw = 0;
 static address g_MmSetPageProtection_Raw = 0;
 static address g_MmFreeIndependentPages_Raw = 0;
-static address g_KeEnterCriticalRegion_Raw = 0;
-static address g_KeLeaveCriticalRegion_Raw = 0;
 static address g_KeQueryInterruptTime_Raw = 0;
 
 static address g_MmCopyVirtualMemory_Raw = 0;
@@ -239,10 +235,10 @@ struct PostboxImports
     uint32_t MmAllocateIndependentPages;
     uint32_t MmSetPageProtection;
     uint32_t MmFreeIndependentPages;
-    // Kernel APCs stay disabled for the mapped worker step; the worker also
-    // uses KeQueryInterruptTimePrecise for the 1 s NMI refresh deadline.
-    uint32_t KeEnterCriticalRegion;
-    uint32_t KeLeaveCriticalRegion;
+    // Kernel APCs stay disabled for the mapped worker step; the
+    // KTHREAD.KernelApcDisable counter is inline (E5), so no resolver slot is
+    // needed. The worker also uses KeQueryInterruptTimePrecise for the 1 s NMI
+    // refresh deadline.
     uint32_t PsLookupThreadByThreadId;
     uint32_t KeQueryInterruptTime;
     uint32_t KeStackAttachProcess;
@@ -1202,22 +1198,38 @@ extern "C" void PostboxNeutralizeDetectorApcs()
     }
 }
 
-extern "C" void PostboxApcsDisable();
+// E5: KeEnterCriticalRegion decrements the per-thread KTHREAD.KernelApcDisable
+// counter (19041: +0x1E4); KeLeaveCriticalRegion increments it. Inline both so
+// no nt routine is resolved or called. Every leave path must still drain
+// pending APCs before thread exit (0x20 otherwise).
+static inline uint8_t* PostboxCurrentThreadObject()
+{
+    const uint64_t Kpcr = __readmsr(0xC0000101);
+    if (!Kpcr) return nullptr;
+    return *(uint8_t**) (uintptr_t) (Kpcr + 0x188);
+}
+
 extern "C" void PostboxApcsDisable()
 {
-    auto* S = PostboxStatePtr;
-    if (S && S->Imports.KeEnterCriticalRegion)
-        ((FnKeEnterCriticalRegion) (uintptr_t) PostboxImportFrom(
-            S, S->Imports.KeEnterCriticalRegion))();
+    uint8_t* Thread = PostboxCurrentThreadObject();
+    if (Thread)
+    {
+        volatile int16_t* ApcDisable =
+            reinterpret_cast<volatile int16_t*>(Thread + 0x1E4);
+        *ApcDisable = static_cast<int16_t>(*ApcDisable - 1);
+    }
 }
 
 extern "C" void PostboxApcsNeutralizeAndEnable()
 {
     PostboxNeutralizeDetectorApcs();
-    auto* S = PostboxStatePtr;
-    if (S && S->Imports.KeLeaveCriticalRegion)
-        ((FnKeLeaveCriticalRegion) (uintptr_t) PostboxImportFrom(
-            S, S->Imports.KeLeaveCriticalRegion))();
+    uint8_t* Thread = PostboxCurrentThreadObject();
+    if (Thread)
+    {
+        volatile int16_t* ApcDisable =
+            reinterpret_cast<volatile int16_t*>(Thread + 0x1E4);
+        *ApcDisable = static_cast<int16_t>(*ApcDisable + 1);
+    }
 }
 
 // Resolve the loaded module that owns Address. Used by the callback-property
@@ -2015,18 +2027,15 @@ static void PostboxNmiMonitorStep(PostboxState* S)
 {
     if (!C || !S || !Step || !g_PostboxPopRspRet || !g_PostboxPopRspRetSkip)
         return false;
-    if (!S->Imports.KeDelayExecutionThread || !S->Imports.KeEnterCriticalRegion ||
-        !S->Imports.KeLeaveCriticalRegion)
+    if (!S->Imports.KeDelayExecutionThread)
         return false;
     C->State = (uint64_t) (uintptr_t) S;
     C->Step = Step;
     C->WaitTarget = (uint64_t) (uintptr_t) PostboxImportFrom(
         S, S->Imports.KeDelayExecutionThread);
     C->WaitInterval = Interval;
-    C->EnterCritical = (uint64_t) (uintptr_t) PostboxImportFrom(
-        S, S->Imports.KeEnterCriticalRegion);
-    C->LeaveCritical = (uint64_t) (uintptr_t) PostboxImportFrom(
-        S, S->Imports.KeLeaveCriticalRegion);
+    C->EnterCritical = (uint64_t) (uintptr_t) &PostboxApcsDisable;
+    C->LeaveCritical = (uint64_t) (uintptr_t) &PostboxApcsNeutralizeAndEnable;
     return true;
 }
 #endif
@@ -2363,9 +2372,9 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     // anti-static-scan, not secrecy: decoded into stack buffers and wiped after the
     // resolve. The resolved pointers remain in .data.
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
-    constexpr uint32_t ImportCount = 31;
+    constexpr uint32_t ImportCount = 29;
 #else
-    constexpr uint32_t ImportCount = 28;
+    constexpr uint32_t ImportCount = 26;
 #endif
     // Non-const so the table can be wiped in place after the resolve. Keeping
     // it in .data avoids the read-only .rdata TLB problem that blocked the
@@ -2392,8 +2401,6 @@ static bool PostboxResolve(address* IpiGenericCallOut)
         EncodeName("PsCreateSystemThread"),
         EncodeName("NtClose"),
 #endif
-        EncodeName("KeEnterCriticalRegion"),
-        EncodeName("KeLeaveCriticalRegion"),
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
         EncodeName("PsLookupThreadByThreadId"),
 #endif
@@ -2454,14 +2461,10 @@ static bool PostboxResolve(address* IpiGenericCallOut)
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsCreateSystemThread_Raw = Functions[17];
     g_ZwClose_Raw = Functions[18];
-    g_KeEnterCriticalRegion_Raw = Functions[19];
-    g_KeLeaveCriticalRegion_Raw = Functions[20];
-    g_PsLookupThreadByThreadId_Raw = Functions[21];
-    g_KeQueryInterruptTime_Raw = Functions[22];
+    g_PsLookupThreadByThreadId_Raw = Functions[19];
+    g_KeQueryInterruptTime_Raw = Functions[20];
 #else
-    g_KeEnterCriticalRegion_Raw = Functions[17];
-    g_KeLeaveCriticalRegion_Raw = Functions[18];
-    g_KeQueryInterruptTime_Raw = Functions[19];
+    g_KeQueryInterruptTime_Raw = Functions[17];
 #endif
     g_KeStackAttachProcess_Raw = Functions[ImportCount - 8];
     g_KeUnstackDetachProcess_Raw = Functions[ImportCount - 7];
@@ -4543,8 +4546,6 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxStatePtr->Imports.PsCreateSystemThread = PostboxRva(g_PsCreateSystemThread_Raw);
     PostboxStatePtr->Imports.ZwClose = PostboxRva(g_ZwClose_Raw);
 #endif
-    PostboxStatePtr->Imports.KeEnterCriticalRegion = PostboxRva(g_KeEnterCriticalRegion_Raw);
-    PostboxStatePtr->Imports.KeLeaveCriticalRegion = PostboxRva(g_KeLeaveCriticalRegion_Raw);
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     PostboxStatePtr->Imports.PsLookupThreadByThreadId = PostboxRva(g_PsLookupThreadByThreadId_Raw);
 #endif
@@ -4578,8 +4579,6 @@ bool PostboxStart(const PostboxConfig* Config)
     g_PsCreateSystemThread_Raw = 0;
     g_ZwClose_Raw = 0;
 #endif
-    g_KeEnterCriticalRegion_Raw = 0;
-    g_KeLeaveCriticalRegion_Raw = 0;
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsLookupThreadByThreadId_Raw = 0;
 #endif
@@ -5275,8 +5274,6 @@ bool VerifyPostboxResolveNames()
         {"MmAllocateIndependentPages", I.MmAllocateIndependentPages},
         {"MmSetPageProtection", I.MmSetPageProtection},
         {"MmFreeIndependentPages", I.MmFreeIndependentPages},
-        {"KeEnterCriticalRegion", I.KeEnterCriticalRegion},
-        {"KeLeaveCriticalRegion", I.KeLeaveCriticalRegion},
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
         {"PsLookupThreadByThreadId", I.PsLookupThreadByThreadId},
 #endif
