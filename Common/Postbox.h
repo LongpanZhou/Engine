@@ -400,6 +400,14 @@ inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
     return PostboxRequestRangeOk(Op, Size, Address, kLegacyBodyVa, MailboxVa, StageBytes);
 }
 
+inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
+{
+    bool Any = false;
+    for (size_t i = 0; i < Size; ++i)
+        Any |= (Key[i] != 0);
+    return Any;
+}
+
 inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullptr)
 {
     auto fail = [&]() { if (error) *error = 30; return false; };
@@ -414,10 +422,7 @@ inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullp
     if (cfg.MailboxVa > PostboxUserLimit - PostboxBytes || (cfg.MailboxVa & 7))
         return fail();
 
-    bool keyNonZero = false;
-    for (uint32_t i = 0; i < sizeof(cfg.Key); ++i)
-        keyNonZero |= (cfg.Key[i] != 0);
-    if (!keyNonZero) return fail();
+    if (!PostboxKeyNonZero(cfg.Key, sizeof(cfg.Key))) return fail();
 
     if (!cfg.MmAllocateIndependentPages || !cfg.MmSetPageProtection ||
         !cfg.MmFreeIndependentPages)
@@ -551,10 +556,7 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
         return fail();
     if (cfg.Reserved != 0) return fail();
 
-    bool keyNonZero = false;
-    for (uint32_t i = 0; i < sizeof(cfg.Key); ++i)
-        keyNonZero |= (cfg.Key[i] != 0);
-    if (!keyNonZero) return fail();
+    if (!PostboxKeyNonZero(cfg.Key, sizeof(cfg.Key))) return fail();
 
     if (!cfg.SectionVa || !cfg.SectionSize || (cfg.SectionVa & 7)) return fail();
     if (cfg.SectionSize < sizeof(PostboxJobBatch) || cfg.SectionSize > PostboxJobSectionMax)
