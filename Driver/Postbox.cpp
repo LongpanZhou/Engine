@@ -464,8 +464,9 @@ static_assert(offsetof(PostboxState, E3) == 0x308, "E3 result offset changed");
 static constexpr uint32_t PostboxCtxOffset = 0x1000;
 static PostboxWorkContext* PostboxCtx(const PostboxState* S)
 {
-    return S ? (PostboxWorkContext*) ((uint8_t*) (uintptr_t) S + PostboxCtxOffset)
-             : nullptr;
+    if (!S) return nullptr;
+    const void* Raw = (const uint8_t*) (uintptr_t) S + PostboxCtxOffset;
+    return (PostboxWorkContext*) __builtin_assume_aligned(Raw, 8);
 }
 static_assert(PostboxCtxOffset >= sizeof(PostboxState), "state/context overlap");
 
@@ -566,7 +567,7 @@ extern "C" void PostboxThreadLoop();
 // Defined with the other call-site wrappers below; declared here because the
 // test-only NMI probe runs before their definitions.
 static void PostboxFreePool(void* Base);
-static int32_t PostboxDelayExecutionThread(uint8_t WaitMode, int32_t Alertable,
+static int32_t PostboxDelayExecutionThread(int32_t WaitMode, uint8_t Alertable,
                                            _LARGE_INTEGER* Interval);
 
 constexpr uint32_t StageBytes = PostboxDataMax;
@@ -1086,7 +1087,7 @@ static constexpr EncodedName EncodedNmiApis[] = {
     EncodeName("KeGetCurrentProcessorNumberEx"),
 };
 
-static void PostboxNmiDecodeName(const EncodedName& In, char* Out, uint32_t OutSize)
+[[maybe_unused]] static void PostboxNmiDecodeName(const EncodedName& In, char* Out, uint32_t OutSize)
 {
     if (!Out || !OutSize) return;
     uint32_t i = 0;
@@ -1095,7 +1096,7 @@ static void PostboxNmiDecodeName(const EncodedName& In, char* Out, uint32_t OutS
     Out[i] = 0;
 }
 
-static void PostboxNmiWipe(void* Data, size_t Size)
+[[maybe_unused]] static void PostboxNmiWipe(void* Data, size_t Size)
 {
     volatile uint8_t* P = (volatile uint8_t*) Data;
     while (Size--) *P++ = 0;
@@ -1110,6 +1111,12 @@ static T PostboxReadUnaligned(const void* P)
     T Value{};
     __builtin_memcpy(&Value, P, sizeof(T));
     return Value;
+}
+
+template<typename T>
+static void PostboxWriteUnaligned(void* P, T Value)
+{
+    __builtin_memcpy(P, &Value, sizeof(T));
 }
 
 struct PostboxNmiSection
@@ -1241,11 +1248,11 @@ extern "C" void PostboxNeutralizeDetectorApcs()
     {
         auto* Next = Entry->Flink;
         auto* Apc = (uint8_t*) (uintptr_t) Entry - 0x10;
-        const uint64_t KernelRoutine = *(const uint64_t*) (Apc + 0x20);
+        const uint64_t KernelRoutine = PostboxReadUnaligned<uint64_t>(Apc + 0x20);
         if (KernelRoutine >= Base && KernelRoutine < Base + Size)
         {
-            *(uint64_t*) (Apc + 0x20) =
-                (uint64_t) (uintptr_t) &PostboxApcNeutralRoutine;
+            PostboxWriteUnaligned<uint64_t>(
+                Apc + 0x20, (uint64_t) (uintptr_t) &PostboxApcNeutralRoutine);
 #ifdef NMI_PROBE
             __atomic_add_fetch(&S->NmiSanitize.ApcNeutralized, 1,
                                __ATOMIC_ACQ_REL);
@@ -1325,17 +1332,18 @@ static bool PostboxNmiContextLooksLikeDetector(PostboxState* S, uint64_t Ctx,
         const uint64_t Rec = Ctx + (uint64_t) Core * 0x120ull;
         if (Rec < Ctx) return false;
         const uint8_t* Nmi = (const uint8_t*) (uintptr_t) Rec;
-        const uint32_t NumFired = *(const uint32_t*) (Nmi + 4);
-        const uint16_t Frames = *(const uint16_t*) (Nmi + 8);
-        const uint64_t NmiRip = *(const uint64_t*) (Nmi + 0x10);
-        const uint64_t NmiRsp = *(const uint64_t*) (Nmi + 0x18);
+        const uint32_t NumFired = PostboxReadUnaligned<uint32_t>(Nmi + 4);
+        const uint16_t Frames = PostboxReadUnaligned<uint16_t>(Nmi + 8);
+        const uint64_t NmiRip = PostboxReadUnaligned<uint64_t>(Nmi + 0x10);
+        const uint64_t NmiRsp = PostboxReadUnaligned<uint64_t>(Nmi + 0x18);
         if (NumFired > 0x100000) return false;
         if (Frames > 32) return false;
         if (NmiRip && NmiRip < 0xFFFF800000000000ull) return false;
         if (NmiRsp && NmiRsp < 0xFFFF800000000000ull) return false;
         for (uint32_t i = 0; i < Frames; ++i)
         {
-            const uint64_t Frame = *(const uint64_t*) (Nmi + 0x20 + i * 8);
+            const uint64_t Frame =
+                PostboxReadUnaligned<uint64_t>(Nmi + 0x20 + i * 8);
             if (Frame && Frame < 0xFFFF800000000000ull) return false;
         }
         return true;
@@ -1408,7 +1416,7 @@ static bool PostboxNmiFindDetectorByCallback(PostboxState* S)
 
 // Locate KiNmiCallbackListHead by decoding KeRegisterNmiCallback's call to
 // KiRegisterNmiSxCallback and that function's RIP-relative load of the list head.
-static uint64_t PostboxNmiFindListHead(address Register)
+[[maybe_unused]] static uint64_t PostboxNmiFindListHead(address Register)
 {
     const uint8_t* P = (const uint8_t*) (uintptr_t) Register;
     if (!P || P[0x0D] != 0xE8) return 0;
@@ -1441,7 +1449,7 @@ static void PostboxNmiFindNt(PostboxState* S, address Nt)
         if (Dos->e_magic == 0x5A4D)
         {
             const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-                ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+                __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
             if (Nth->Signature == 0x00004550 && Nth->OptionalHeader.SizeOfImage)
             {
                 S->NmiSanitize.NtSize = Nth->OptionalHeader.SizeOfImage;
@@ -1507,7 +1515,7 @@ static uint32_t PostboxNmiExecSections(address Nt, uint64_t NtSize,
 
 // First 0xC3 in an executable nt section. Executing at that byte is a valid ret;
 // the frame trampoline uses it to pop the original RIP and resume the mapped code.
-static uint64_t PostboxNmiFindRetGadget(address Nt, uint64_t NtSize)
+[[maybe_unused]] static uint64_t PostboxNmiFindRetGadget(address Nt, uint64_t NtSize)
 {
     PostboxNmiSection Sections[16] = {};
     const uint32_t Count = PostboxNmiExecSections(Nt, NtSize, Sections, 16);
@@ -1598,14 +1606,14 @@ static bool PostboxNtFunctionEntry(address Nt, uint64_t NtSize, uint64_t Address
     const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
     if (Dos->e_magic != 0x5A4D) return false;
     const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
     if (Nth->Signature != 0x00004550) return false;
     const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
     if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
         (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
         return false;
     const auto* Entries = (const PostboxRuntimeFunction*)
-        ((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
     const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
     const uint32_t Want = (uint32_t) (Address - (uint64_t) (uintptr_t) Nt);
     uint32_t Lo = 0, Hi = Count;
@@ -1698,14 +1706,14 @@ static bool PostboxNtExactEntry(address Nt, uint64_t NtSize, uint64_t Address)
     const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
     if (Dos->e_magic != 0x5A4D) return false;
     const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
     if (Nth->Signature != 0x00004550) return false;
     const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
     if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
         (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
         return false;
     const auto* Entries = (const PostboxRuntimeFunction*)
-        ((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
     const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
     const uint32_t Want = (uint32_t) (Address - (uint64_t) (uintptr_t) Nt);
     uint32_t Lo = 0, Hi = Count;
@@ -1763,14 +1771,14 @@ static uint64_t PostboxNmiFindRetThunk(address Nt, uint64_t NtSize)
     const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
     if (Dos->e_magic != 0x5A4D) return 0;
     const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
     if (Nth->Signature != 0x00004550) return 0;
     const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
     if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
         (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
         return 0;
     const auto* Entries = (const PostboxRuntimeFunction*)
-        ((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
     const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
     for (uint32_t i = 0; i < Count; ++i)
     {
@@ -1794,14 +1802,14 @@ static uint64_t PostboxNmiFindSkipThunk(address Nt, uint64_t NtSize)
     const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
     if (Dos->e_magic != 0x5A4D) return 0;
     const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
     if (Nth->Signature != 0x00004550) return 0;
     const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
     if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
         (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
         return 0;
     const auto* Entries = (const PostboxRuntimeFunction*)
-        ((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress);
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
     const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
     for (uint32_t i = 0; i < Count; ++i)
     {
@@ -1903,23 +1911,29 @@ extern "C" uint8_t PostboxNmiSanitizeCallback(void* Context, uint8_t Handled,
                 // unKOver NMI_CONTEXT: rewrite interrupted RIP/RSP and any mapped
                 // stack frames, but preserve threadId/numFired/frames.
                 auto* Base = (uint8_t*) (uintptr_t) Ctx + (uint64_t) Core * 0x120ull;
-                auto* NmiRip = (uint64_t*) (Base + 0x10);
-                auto* NmiRsp = (uint64_t*) (Base + 0x18);
-                if (*NmiRip >= S->NmiSanitize.ImageBase && *NmiRip < ImageEnd)
+                uint64_t NmiRip = PostboxReadUnaligned<uint64_t>(Base + 0x10);
+                uint64_t NmiRsp = PostboxReadUnaligned<uint64_t>(Base + 0x18);
+                if (NmiRip >= S->NmiSanitize.ImageBase && NmiRip < ImageEnd)
                 {
-                    *NmiRip = RetAddr ? RetAddr : S->NmiSanitize.NtBase;
+                    NmiRip = RetAddr ? RetAddr : S->NmiSanitize.NtBase;
+                    PostboxWriteUnaligned<uint64_t>(Base + 0x10, NmiRip);
                     Wrote = true;
                 }
                 if (Mapped && EntryRsp >= 0xFFFF800000000000ull)
-                    *NmiRsp = EntryRsp;
-                uint16_t Frames = *(uint16_t*) (Base + 8);
+                {
+                    NmiRsp = EntryRsp;
+                    PostboxWriteUnaligned<uint64_t>(Base + 0x18, NmiRsp);
+                }
+                uint16_t Frames = PostboxReadUnaligned<uint16_t>(Base + 8);
                 if (Frames > 32) Frames = 32;
                 for (uint32_t f = 0; f < Frames; ++f)
                 {
-                    auto* Slot = (uint64_t*) (Base + 0x20 + f * 8);
-                    if (*Slot >= S->NmiSanitize.ImageBase && *Slot < ImageEnd)
+                    const uint64_t Slot = PostboxReadUnaligned<uint64_t>(
+                        Base + 0x20 + f * 8);
+                    if (Slot >= S->NmiSanitize.ImageBase && Slot < ImageEnd)
                     {
-                        *Slot = S->NmiSanitize.NtBase;
+                        PostboxWriteUnaligned<uint64_t>(
+                            Base + 0x20 + f * 8, S->NmiSanitize.NtBase);
                         Wrote = true;
                     }
                 }
@@ -1927,7 +1941,8 @@ extern "C" uint8_t PostboxNmiSanitizeCallback(void* Context, uint8_t Handled,
                 if (Wrote)
                 {
                     S->NmiSanitize.Writes++;
-                    S->NmiSanitize.LastCount = *(uint32_t*) (Base + 4);
+                    S->NmiSanitize.LastCount =
+                        PostboxReadUnaligned<uint32_t>(Base + 4);
                     S->NmiSanitize.LastUser = 0;
                     S->NmiSanitize.LastCore = Core;
                     S->NmiSanitize.LastRip = *NmiRip;
@@ -1984,7 +1999,7 @@ static bool PostboxNmiListHasDetector(PostboxState* S)
 }
 
 // True when our entry is older than the detector's entry (detector runs first).
-static bool PostboxNmiOrderOk(PostboxState* S, uint64_t Self)
+[[maybe_unused]] static bool PostboxNmiOrderOk(PostboxState* S, uint64_t Self)
 {
     uint64_t Entry = *(uint64_t*) (uintptr_t) S->NmiSanitize.ListHead;
     bool SeenSelf = false;
@@ -2137,6 +2152,8 @@ static bool PostboxNmiTryActivate(PostboxState* S)
 
 static bool PostboxNmiSanitizeInit(PostboxState* S, uint64_t ImageBase, uint64_t ImageSize)
 {
+    (void) ImageBase;
+    (void) ImageSize;
     if (!S) return false;
     auto& N = S->NmiSanitize;
     __builtin_memset(&N, 0, sizeof(N));
@@ -2672,7 +2689,7 @@ static int32_t PostboxMmCopyVirtualMemorySpoof(
 // Spoofed wrappers for the worker/DPC/reaper calls. In a non-STACK_SPOOF build
 // these are direct calls; in the test build the target sees an nt gadget as its
 // return address, so a stack walk inside the API has no mapped return address.
-static int32_t PostboxDelayExecutionThread(uint8_t WaitMode, int32_t Alertable,
+static int32_t PostboxDelayExecutionThread(int32_t WaitMode, uint8_t Alertable,
                                            _LARGE_INTEGER* Interval)
 {
 #ifdef STACK_SPOOF
@@ -2910,7 +2927,7 @@ static void PostboxCloseEventThread(void* Handle)
 }
 #endif
 
-static void PostboxInitializeTimer(PostboxTimer* Timer, int32_t Type)
+[[maybe_unused]] static void PostboxInitializeTimer(PostboxTimer* Timer, int32_t Type)
 {
 #ifdef STACK_SPOOF
     if (g_PostboxApiShadow && g_KeInitializeTimerEx)
@@ -2922,7 +2939,7 @@ static void PostboxInitializeTimer(PostboxTimer* Timer, int32_t Type)
     ((FnKeInitializeTimerEx) g_KeInitializeTimerEx)(Timer, Type);
 }
 
-static void PostboxInitializeDpc(PostboxDpc* Dpc, void (*Routine)(void*, void*, void*, void*),
+[[maybe_unused]] static void PostboxInitializeDpc(PostboxDpc* Dpc, void (*Routine)(void*, void*, void*, void*),
                                  void* Context)
 {
 #ifdef STACK_SPOOF
@@ -3567,7 +3584,7 @@ static void PostboxDeadTick()
 // DPC install. The KDPC points at the real nt PfSnPowerBoostDpc function, which
 // queues the work item at DeferredContext+0x88. The work item's WorkerRoutine is
 // a .pdata-covered nt jmp-[rcx] thunk and [Context] is the mapped work entry.
-static bool PostboxInstallDpcSpoof(PostboxState* S)
+[[maybe_unused]] static bool PostboxInstallDpcSpoof(PostboxState* S)
 {
     if (!S || !PostboxCtx(S)) return false;
     uint64_t Nt = S->NmiSanitize.NtBase;
@@ -3579,7 +3596,7 @@ static bool PostboxInstallDpcSpoof(PostboxState* S)
         if (Dos->e_magic == 0x5A4D)
         {
             const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-                ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+                __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
             if (Nth->Signature == 0x00004550)
                 NtSize = Nth->OptionalHeader.SizeOfImage;
         }
@@ -3789,7 +3806,7 @@ static bool PostboxStartEventAtStart()
         if (Dos->e_magic == 0x5A4D)
         {
             const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-                ((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew);
+                __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
             if (Nth->Signature == 0x00004550)
                 NtSize = Nth->OptionalHeader.SizeOfImage;
         }
