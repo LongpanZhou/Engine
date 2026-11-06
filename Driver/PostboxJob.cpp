@@ -75,9 +75,8 @@ static int32_t PostboxJobCopy(const PostboxJobImports& Imports,
 // DV-57: live EPROCESS layout check for the job-only build. The loader passes
 // PsGetCurrentProcess; the fields below are the same offsets pinned by the
 // static asserts in Lib/structs.h.
-static bool PostboxJobLayoutOk(const PostboxJobImports& I)
+static bool PostboxJobLayoutOk(void* Current)
 {
-    void* Current = I.PsGetCurrentProcess();
     if (!Current) return false;
     const _EPROCESS* P = (_EPROCESS*) Current;
     if (!P->UniqueProcessId) return false;
@@ -132,12 +131,12 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         !Imports.AcquireExitSync || !Imports.ReleaseExitSync || !Imports.CreateTime)
         return FailEarly(47);
 
-    if (!PostboxJobLayoutOk(Imports))
-        return FailEarly(49);
-
     void* Current = Imports.PsGetCurrentProcess();
     if (!Current)
         return FailEarly(47);
+
+    if (!PostboxJobLayoutOk(Current))
+        return FailEarly(49);
 
     // Take the master out of both config copies before touching the section.
     // The loader-owned page is writable; the stack copy is wiped immediately.
