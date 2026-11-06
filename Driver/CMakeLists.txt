@@ -24,9 +24,10 @@ else()
 endif()
 
 # F1 job-only: no persistent channel, PBOX config, mailbox, timer/DPC, work
-# item, NMI sanitizer, stack spoof, or reaper. Test-only; the product build
-# below keeps the stealth profile.
-option(POSTBOX_JOB_ONLY "Test-only F1 job-only driver (no persistent channel)" OFF)
+# item, NMI sanitizer, stack spoof, or reaper. The batch runs inline in the
+# loader entry and the image is freed afterwards, so there is no resident
+# driver-side object. The persistent profile below remains the default.
+option(POSTBOX_JOB_ONLY "Job-only batch driver (no persistent channel)" OFF)
 if(POSTBOX_JOB_ONLY)
     list(APPEND VARIANT_DEFINES
             POSTBOX_JOB
@@ -77,11 +78,13 @@ option(POSTBOX_EVENT_START "Exact-entry event thread start (product default)" ON
 
 # The job-only image deliberately has no Postbox state page, NMI machinery, or
 # stack-spoof trampolines. Refuse probe/NMI combinations instead of compiling a
-# job-only image that silently depends on the persistent code.
+# job-only image that silently depends on the persistent code. POSTBOX_EVENT_START
+# is a persistent-channel switch and is intentionally ignored here; it does not
+# contribute code to the job-only build.
 if(POSTBOX_JOB_ONLY)
     foreach(_Probe POSTBOX_NMI T2_PROBE E3_DPC_PROBE NMI_PROBE STACK_PROBE
                    POSTBOX_KEEP_THREAD_SPOOF POSTBOX_NMI_ALLOW_MAPPED_CALLBACK
-                   POSTBOX_ALLOW_MID_FUNCTION_GADGETS POSTBOX_EVENT_START)
+                   POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
         if(${_Probe})
             message(FATAL_ERROR "POSTBOX_JOB_ONLY cannot be combined with ${_Probe}")
         endif()

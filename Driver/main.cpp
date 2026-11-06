@@ -26,6 +26,7 @@ using namespace intrin;
 #endif
 #ifdef POSTBOX_JOB
 #include "../Common/PostboxCrypto.h"
+#include "../Common/PostboxJobCrypto.h" // sealed job batch/data helpers
 #include "PostboxJob.cpp" // F1 job-post: one map, one entry, N jobs, one teardown
 #endif
 #ifdef POSTBOX_NMI

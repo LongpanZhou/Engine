@@ -428,22 +428,29 @@ inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullp
 }
 
 // ---------------------------------------------------------------------------
-// F1 Job-post ABI (test-only; POSTBOX_JOB builds).
+// F1 Job-post ABI (POSTBOX_JOB builds).
 //
-// One map, one entry, N jobs, one teardown. The loader owns an unnamed
+// One map, one entry, N jobs, one teardown. The controller owns an unnamed
 // pagefile-backed section containing a PostboxJobBatch plus the job data. The
 // driver runs inline in the entry thread (the loader's dummy thread), copies
-// the batch to its stack, executes each job with MmCopyVirtualMemory, writes
-// the result records back, and returns. No timer, DPC, work item, thread, or
-// state page is created. TargetPid == 0 means the current (loader) process.
+// the sealed batch to its stack, opens it, executes each job with
+// MmCopyVirtualMemory, writes the sealed result records back, and returns. No
+// timer, DPC, work item, thread, or state page is created. TargetPid == 0 means
+// the current (loader) process.
+//
+// Version 2 seals the batch and every data region with ChaCha20 and
+// authenticates the ciphertext batch with SipHash-2-4. The master key is the
+// 32-byte Key field; each hop erases its copy once the child key schedule is
+// derived (see PostboxJobCrypto.h). The section never carries plaintext target
+// VAs, sizes, or read/write data.
 // ---------------------------------------------------------------------------
 
 // Non-ASCII tags: the job config/batch must not add a plaintext "PBJ1"/"BJB1"
 // signature to the image or the section.
 constexpr uint32_t PostboxJobConfigMagic = 0x8F3A27C1;
-constexpr uint32_t PostboxJobConfigVersion = 1;
+constexpr uint32_t PostboxJobConfigVersion = 2;
 constexpr uint32_t PostboxJobBatchMagic = 0x9B4D62E5;
-constexpr uint32_t PostboxJobBatchVersion = 1;
+constexpr uint32_t PostboxJobBatchVersion = 2;
 constexpr uint64_t PostboxJobDoneMagic = 0xA7C3E91D5B28F064ull;
 constexpr uint32_t PostboxJobMax = 32;
 constexpr uint32_t PostboxJobMaxBytes = 0x10000;         // per job
@@ -453,7 +460,7 @@ constexpr uint32_t PostboxJobSectionMax = 0x100000;      // 1 MiB
 // the PostboxJobBatch at +0x100, and the data regions after +0x1000. The child
 // loader maps the inherited handle and builds the driver config from it.
 constexpr uint32_t PostboxJobSectionMagic = 0x8C4E71B3;
-constexpr uint32_t PostboxJobSectionVersion = 1;
+constexpr uint32_t PostboxJobSectionVersion = 2;
 constexpr uint32_t PostboxJobSectionHeaderBytes = 0x100;
 constexpr uint32_t PostboxJobSectionBatchOffset = 0x100;
 
@@ -467,8 +474,8 @@ struct PostboxJobSectionHeader
     uint64_t TargetPid;             // nonzero; controller or game process
     uint64_t TargetCreateTime;      // nonzero
     uint64_t Nonce;                 // matches the batch/config
-    uint8_t Key[32];                // SipHash-2-4 key in [0..15]
-    uint64_t Mac;                   // SipHash-2-4 over the batch
+    uint8_t Key[32];                // master key; child zeroes after load
+    uint64_t Mac;                   // SipHash-2-4 over the sealed batch
     uint8_t Reserved[0x100 - 0x58];
 };
 static_assert(sizeof(PostboxJobSectionHeader) == 0x100,
@@ -498,11 +505,11 @@ struct PostboxJobBatch
     uint32_t Magic;                 // PostboxJobBatchMagic
     uint32_t Version;               // PostboxJobBatchVersion
     uint32_t Count;                 // 1..PostboxJobMax
-    uint32_t Flags;                 // must be 0
+    uint32_t Flags;                 // must be 0 in a request
     uint64_t TargetPid;             // 0 = current process
     uint64_t TargetCreateTime;      // 0 = do not verify
     uint64_t Nonce;                 // must match the config
-    uint64_t Reserved;
+    uint64_t Reserved;              // input 0; PostboxJobDoneMagic in a result
     PostboxJobRecord Jobs[PostboxJobMax];
 };
 static_assert(sizeof(PostboxJobBatch) == 0x530, "job batch ABI changed");
@@ -521,9 +528,9 @@ struct PostboxJobConfig
     uint64_t TargetPid;             // 0 = current process
     uint64_t TargetCreateTime;      // 0 = do not verify
     uint64_t Nonce;                 // binds this config to the batch
-    uint8_t Key[32];                // SipHash-2-4 key in [0..15]; [16..31] zero
+    uint8_t Key[32];                // master key; driver derives and wipes
     PostboxImageLayout Layout;      // loader-built image section map
-    uint64_t Mac;                   // SipHash-2-4(Key, input PostboxJobBatch)
+    uint64_t Mac;                   // SipHash-2-4 over the sealed PostboxJobBatch
     // DV-17: the loader resolves these seven nt exports and passes their
     // addresses. The job-only driver has no export-name table/resolver.
     uint64_t Imports[7];            // PsGetCurrentProcess, PsLookupProcessByProcessId,
