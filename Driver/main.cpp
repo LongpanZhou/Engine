@@ -27,7 +27,7 @@ using namespace intrin;
 #ifdef POSTBOX_JOB
 #include "../Common/PostboxCrypto.h"
 #include "../Common/PostboxJobCrypto.h" // sealed job batch/data helpers
-#include "PostboxJob.cpp" // F1 job-post: one map, one entry, N jobs, one teardown
+#include "PostboxJob.cpp" // job-only batch: one map, one entry, N jobs, one teardown
 #endif
 #ifdef POSTBOX_NMI
 #include "PostboxNmi.cpp" // constructed-IDT NMI gate; only in POSTBOX_NMI builds
@@ -127,7 +127,7 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     const bool PostboxMode = false;
 #endif
 
-    // F1 Job-post: the loader passes a PostboxJobConfig instead of the
+    // Job-only build: the loader passes a PostboxJobConfig instead of the
     // persistent PostboxConfig. The magic is the only mode discriminator; both
     // configs carry the image layout at offset 0x58.
 #ifdef POSTBOX_JOB
@@ -152,8 +152,8 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         const bool Protected = JobMode
             ? ProtectImageSectionsLayout(
                   &reinterpret_cast<const PostboxJobConfig*>(RegistryPath)->Layout,
-                  false /* F1: loader pre-protected; no global IPI */,
-                  true  /* F1: verify-only, do not rewrite PTEs */)
+                  false /* loader pre-protected; no global IPI */,
+                  true  /* verify-only; do not rewrite PTEs */)
             : ProtectImageSections((const PostboxConfig*) RegistryPath);
 #endif
 #else
@@ -228,9 +228,9 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     }
 #endif
 
-    // DV-57: live EPROCESS/PEB layout check; fail closed if the target build
-    // does not match the pinned 19041 offsets. The job-only build performs the
-    // equivalent check inside PostboxRunJobs from its PsGetCurrentProcess import.
+    // EPROCESS/PEB layout check; fail closed if the target build does not match
+    // the pinned 19041 offsets. The job-only build performs the equivalent check
+    // inside PostboxRunJobs from its PsGetCurrentProcess import.
 #ifndef POSTBOX_JOB_ONLY
     print(INFO("DriverEntry: step 0.8b VerifyProcessLayout()"));
     if (!VerifyProcessLayout())
@@ -324,9 +324,9 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     // exit and a redundant artifact.
     print(INFO("DriverEntry: step 5 ErasePeHeader() skipped (mapper publishes headerless)"));
 
-    // Step 6: F1 Job-post runs the batch inline and returns. No timer, DPC,
-    // work item, thread, or state page is created; the loader frees the image
-    // as soon as the entry returns.
+    // Step 6: the job-only batch runs inline and returns. No timer, DPC, work
+    // item, thread, or state page is created; the loader frees the image as soon
+    // as the entry returns.
 #ifdef POSTBOX_JOB
     if (JobMode)
     {

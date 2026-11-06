@@ -1,4 +1,4 @@
-// F1 job-only shared helpers.
+// Job-only shared helpers.
 //
 // Included by main.cpp only for POSTBOX_JOB_ONLY builds. The job-only image has
 // no Postbox channel, PBOX config, mailbox, timer, DPC, work item, NMI
@@ -57,10 +57,10 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
     return true;
 }
 
-// F1 protection pass: the loader applied the final section map before the
-// entry, so this pass only verifies the split on the entry CPU. It deliberately
-// has no PostboxResolve, no PTE write, and no KeIpiGenericCall: the job image
-// carries no export-name table and no global TLB IPI.
+// Image protection verifier: the loader applied the final section map before
+// the entry, so this pass only verifies the split on the entry CPU. It has no
+// PostboxResolve, no PTE write, and no KeIpiGenericCall: the job image carries
+// no export-name table and no global TLB IPI.
 bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
 {
     PostboxStartFailure = 20;

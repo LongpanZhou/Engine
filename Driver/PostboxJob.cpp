@@ -1,4 +1,4 @@
-// F1 Job-post: one map, one entry, N jobs, one teardown.
+// Job-only batch: one map, one entry, N jobs, one teardown.
 //
 // Included by main.cpp only when POSTBOX_JOB is defined. The controller owns an
 // unnamed pagefile-backed section containing a sealed PostboxJobBatch and the
@@ -25,9 +25,9 @@
 constexpr uint32_t PostboxJobChunkBytes = 0x400;
 
 // The job path needs seven resolved routines. Copy them to the stack and zero
-// the .data slots before the first copy so a T2 .data scan during the batch
-// does not find the routine table (D-06/C-01). PostboxStart's normal move to
-// the state page never runs in job mode.
+// the .data slots before the first copy so a .data scan during the batch does
+// not find the routine table. The persistent channel's state-page move does not
+// run in job mode.
 struct PostboxJobImports
 {
     FnPsGetCurrentProcess PsGetCurrentProcess;
@@ -72,7 +72,7 @@ static int32_t PostboxJobCopy(const PostboxJobImports& Imports,
     return Status;
 }
 
-// DV-57: live EPROCESS layout check for the job-only build. The loader passes
+// EPROCESS layout check for the job-only build. The caller passes
 // PsGetCurrentProcess; the fields below are the same offsets pinned by the
 // static asserts in Lib/structs.h.
 static bool PostboxJobLayoutOk(void* Current)
@@ -98,7 +98,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     Cfg = *Config;
 
     // The loader-owned page is writable. Erase both copies of the master on
-    // every early return, not just the normal path (M1).
+    // every early return, not just the normal path.
     auto WipeConfigKey = [&]()
     {
         PostboxWipe(const_cast<uint8_t*>(Config->Key), sizeof(Config->Key));

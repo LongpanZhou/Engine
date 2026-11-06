@@ -428,7 +428,7 @@ inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullp
 }
 
 // ---------------------------------------------------------------------------
-// F1 Job-post ABI (POSTBOX_JOB builds).
+// Job-only batch ABI (POSTBOX_JOB builds).
 //
 // One map, one entry, N jobs, one teardown. The controller owns an unnamed
 // pagefile-backed section containing a PostboxJobBatch plus the job data. The
@@ -531,8 +531,8 @@ struct PostboxJobConfig
     uint8_t Key[32];                // master key; driver derives and wipes
     PostboxImageLayout Layout;      // loader-built image section map
     uint64_t Mac;                   // SipHash-2-4 over the sealed PostboxJobBatch
-    // DV-17: the loader resolves these seven nt exports and passes their
-    // addresses. The job-only driver has no export-name table/resolver.
+    // The loader resolves these seven nt exports and passes their addresses.
+    // The job-only driver has no export-name table/resolver.
     uint64_t Imports[7];            // PsGetCurrentProcess, PsLookupProcessByProcessId,
                                     // ObDereferenceObject, MmCopyVirtualMemory,
                                     // PsAcquire/ReleaseProcessExitSynchronization,

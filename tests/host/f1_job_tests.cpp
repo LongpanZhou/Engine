@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Engine-ci/tests/host/f1_job_tests.cpp
 //
-// Host-side tests for the F1 Job-post ABI and its pure validators. These tests
+// Host-side tests for the job-only batch ABI and its pure validators. These tests
 // do not touch the kernel: they pin the struct sizes/offsets the loader and the
 // driver share, and every accept/reject branch that runs before the driver
 // touches the job section.

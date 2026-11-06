@@ -23,7 +23,7 @@ else()
     list(APPEND VARIANT_DEFINES NDEBUG)
 endif()
 
-# F1 job-only: no persistent channel, PBOX config, mailbox, timer/DPC, work
+# Job-only build: no persistent channel, PBOX config, mailbox, timer/DPC, work
 # item, NMI sanitizer, stack spoof, or reaper. The batch runs inline in the
 # loader entry and the image is freed afterwards, so there is no resident
 # driver-side object. The persistent profile below remains the default.
@@ -96,9 +96,10 @@ if(POSTBOX_NMI)
     list(APPEND VARIANT_DEFINES POSTBOX_NMI)
     list(APPEND POSTBOX_NMI_SOURCES PostboxNmi.S)
 endif()
-# F1 Job-post: one map, one entry, N jobs, one teardown. Test-only; the
-# deployment build leaves it OFF.
-option(POSTBOX_JOB "Test-only F1 job-post batch mode" OFF)
+# Job batch mode: one map, one entry, N jobs, one teardown. Enables POSTBOX_JOB.
+# POSTBOX_JOB_ONLY is the channel-free profile; this option alone keeps the
+# persistent build.
+option(POSTBOX_JOB "Job batch mode (POSTBOX_JOB)" OFF)
 if(POSTBOX_JOB)
     list(APPEND VARIANT_DEFINES POSTBOX_JOB)
 endif()
