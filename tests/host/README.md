@@ -23,6 +23,10 @@ Four small executables are built into `out\tests\host\` and run in sequence:
 Exit code 0 with four `0 failed` summaries means green. Current totals:
 **driver 269, crypto 763, client 41, mapload 274 checks (1,347).**
 
+`scripts\run-f1-tests.ps1` builds `f1_job_tests.exe` into `out\tests\f1\` with
+the same clang64 toolchain and runs it. It covers the job batch ABI and
+validators and is not part of the four-suite unit runner.
+
 ## What is covered
 
 ### `driver_tests.cpp` — Engine-ci/Driver freestanding fragments
@@ -75,7 +79,7 @@ Correctness is pinned against **independent references**, not self-consistency:
 | `PostboxConfigValid` (shared `Common/Postbox.h`) | valid config accepted; every invalid field rejected with the `PostboxStartFailure` entry code (30): magic, version, pid, mailbox VA (zero/unaligned/past the user limit), create time, session, ntoskrnl base, `Reserved` independent-page bit, all-zero key, each of the three independent-page helpers; `Reserved=3` accepted (only bit 0 matters); purity (no config mutation) — the driver now validates before `MemSetPreStartNtoskrnl` |
 | Page flags + body lengths (shared `Common/Postbox.h`) | `PostboxMergePageFlags` precedence Rx > RwNx > RNx (later read-only does not downgrade a writable page); `PostboxRequestBodyLen` (pb_write only); `PostboxResponseBodyLen` (failure → 0, pb_read → Size, pb_nmi → 8, ping/write/stop → 0) |
 | Poll decision helpers (shared `Common/Postbox.h`) | `PostboxSequenceVerdict`: next Seq / same-Seq idle (session+nonce+Ack) / same-Seq stop candidate / replay+wrong-session auth failure / `0xFFFFFFFF -> 0` wrap; `PostboxRequestShapeOk`: known op, zero-body ops must be Size 0, other ops nonzero, same-Seq only for pb_stop; `PostboxRequestRangeOk`: null/past-user-limit/stage-bound rejects, strict `Address+Size < PostboxUserLimit`, write-over-header reject (read allowed), exact mailbox-start edge |
-| ABI/protocol | `PostboxKeys` 64 B, `PostboxHeader` 0x40, `PostboxSectionHandoff` 0x48, `PostboxConfig` 0x110, `PostboxImageLayout` 0xB0, magic IDs, all field offsets, op/page-flag/handshake-state values, `PostboxBytes/DataAt/DataMax`, `PostboxSectionBytes/Version`, `kHeader*`, `kMaxBodyBlocks` |
+| ABI/protocol | `PostboxKeys` 64 B, `PostboxHeader` 0x48, `PostboxSectionHandoff` 0x48, `PostboxConfig` 0x110, `PostboxImageLayout` 0xB0, magic IDs, all field offsets, op/page-flag/handshake-state values, `PostboxBytes/DataAt/DataMax`, `PostboxSectionBytes/Version`, `kHeader*`, `kMaxBodyBlocks` |
 
 ### `mapload_tests.cpp` — mapload mapper + controller fragments
 
@@ -106,6 +110,14 @@ test output.
 | `PlanStopBestEffort` | Seq 0 → no stop; nonzero → submit pb_stop with the same Seq (same-Seq stop / LastSeq+1 semantics) |
 | `PostboxResponseBodyLen` / `PostboxRequestBodyLen` | failure → 0, pb_read → Size, pb_nmi → 8, probes → fixed structs (NMI_PROBE/STACK_PROBE build), pb_write request → Size only |
 
+### `f1_job_tests.cpp` — job batch ABI and validators
+
+| Product | Tests pin |
+|---|---|
+| `PostboxJobConfig` / `PostboxJobBatch` | struct sizes and field offsets, section-header layout, magic/version values, `PostboxJobMax`/`PostboxJobMaxBytes`/`PostboxJobSectionMax` |
+| `PostboxJobConfigValid` / `PostboxJobBatchValid` | every reject branch (magic/version/reserved, pid/create-time pair, section VA/size bounds, count, layout, import slots, job op/size/range/data offset) and the exact accept edges, including the full 32-byte key check; validation is pure |
+| `PostboxJobCrypto.h` | SipHash key/body sensitivity; `JobCryptBatch`/`JobCryptData` round trips, request/result domain separation, chunked-keystream continuity; end-to-end seal/authenticate/open/validate flow |
+
 ### Kernel DEBUG self-tests (`#ifdef DEBUG` in `Engine-ci/Driver`)
 
 The kernel-only paths cannot run on the host, so they are covered by DEBUG-only
@@ -118,7 +130,7 @@ builds compile both the calls and the functions out.
 | `VerifyProcessEnumeration` (`Process.cpp`) | DriverEntry step 0.8 | `EnumerateEProcess(L"System", 4) == PsInitialSystemProcess`; `EnumerateKProcess(L"ntoskrnl.exe") == GetNtoskrnl()`; a missing process returns null; the System PEB walk returns null |
 | `VerifyFindFuncExports` (`Scan.cpp`) | DriverEntry step 0.9 | the real ntoskrnl export walk returns the same addresses as the `__imp_PsInitialSystemProcess`/`__imp_PsLoadedModuleList` slots; a missing name returns null; the batch fills the same results |
 | `VerifyPostboxStateWipe` (`Postbox.cpp`) | DriverEntry step 6.5, after `PostboxStart` | the consumed `Cfg` copy is all zero; derived keys are non-zero; `SessionId`/`MailboxVa`/`Stage`/`Process` are set; the import table was adopted; `PostboxWipe` zeroes every byte and tolerates null |
-| `VerifyPostboxResolveNames` (`Postbox.cpp`) | step 6.5 | all 21 adopted imports (`PostboxResolve`'s 19 routines plus the three independent-page helpers) are non-null — every encoded name decoded and resolved |
+| `VerifyPostboxResolveNames` (`Postbox.cpp`) | step 6.5 | every adopted import (`PostboxResolve`'s names plus the independent-page helpers) is non-null — every encoded name decoded and resolved |
 | `VerifyPostboxStage` (`Postbox.cpp`) | step 6.5 | the NX stage exists, is an independent-page allocation, the reaper range is non-empty, and the stage-size constants match the protocol |
 | `VerifyPageProtection` (`Postbox.cpp`) | inside `ProtectImageSections` | re-reads each page's PTE after `SetPageProtection` and requires Present + the requested W/NX bits |
 | `VerifyModuleListRoundTrip` (`Hide.cpp`) | DriverEntry step 2.5 (SCM profile) | the loader entry is in `PsLoadedModuleList`, `UnlinkDriverFromModuleList` removes it, `RelinkDriverIntoModuleList` restores it |
@@ -201,6 +213,8 @@ were executed on the clone.
 
 - Driver-side pure code: extend `driver_tests.cpp`; keep the unity include order.
 - Client parser/protocol code: extend `postbox_client_tests.cpp`.
+- Job batch ABI/validators: extend `f1_job_tests.cpp` (run via
+  `scripts/run-f1-tests.ps1`).
 - Mapload-side pure code: extend `mapload_tests.cpp`; stub new externs in the
   stub block (control layer + KernelForge symbols) and keep `Log()` forwarded.
 - Use the `CHECK(...)` micro-harness; one behaviour per check; when pinning a

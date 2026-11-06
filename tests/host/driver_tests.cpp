@@ -12,7 +12,7 @@
 // with the same include order Driver main.cpp uses. No kernel memory access
 // happens here.
 //
-// IMPORTANT: unit tests, debug-only in spirit — this target is compiled only
+// IMPORTANT: unit tests, debug-only in spirit - this target is compiled only
 // by scripts/run-unit-tests.ps1; it is not part of the driver build and never
 // ships.
 //
@@ -69,7 +69,7 @@ extern "C" void** __imp_PsLoadedModuleList = &g_HostPsLoadedModuleList;
 static uintptr_t AddrOf(address A) { return static_cast<uintptr_t>(A); }
 
 // ===========================================================================
-// 1. Crypt.cpp — compile-time string/bytes codec (XorSeed family)
+// 1. Crypt.cpp - compile-time string/bytes codec (XorSeed family)
 // ===========================================================================
 
 // The encode contract exactly as the driver's runtime decode sites rely on:
@@ -177,7 +177,7 @@ static void TestEncodeBytesRoundTrip()
     CHECK(enc[0] == (char)(withTerm[0] ^ SEED));    // and it moved the bytes
     CHECK(enc[5] == '\0' && dec[5] == '\0');        // terminator untouched
 
-    // DOCUMENTED QUIRK: an array with a nonzero last byte does NOT round-trip —
+    // DOCUMENTED QUIRK: an array with a nonzero last byte does NOT round-trip -
     // the output is value-initialized, so the untouched last element reads back
     // as 0 (the byte is effectively lost, not moved).
     const std::array<char, 2> full = {'\x48', '\xFF'};
@@ -187,7 +187,7 @@ static void TestEncodeBytesRoundTrip()
 }
 
 // ===========================================================================
-// 2. Scan.cpp — pattern parser, signature scan, string helpers
+// 2. Scan.cpp - pattern parser, signature scan, string helpers
 // ===========================================================================
 
 static void TestHexToByte()
@@ -217,7 +217,8 @@ static void TestPatternToBytes()
 
     // '??' COLLAPSES: after the first wildcard the parser does i += 2, which
     // consumes the second '?' as well, so "4A ?? 60" is one wildcard + hex pair
-    // (len 3, not 4). Faithful as coded — see the review note in the README.
+    // (len 3, not 4). Faithful as coded (see the documented quirks in
+    // tests/host/README.md).
     auto p3 = PatternToBytes("4A ?? 60");
     CHECK(p3.Length == 3);
     CHECK(p3.Bytes[0] == '\x4A');
@@ -256,7 +257,7 @@ static void TestPatternToBytes()
 static void TestSignatureScan()
 {
     // SignatureScan's runtime contract: the caller passes the DECODED signature
-    // bytes (PatternToBytes output), not the textual pattern — the scan path
+    // bytes (PatternToBytes output), not the textual pattern - the scan path
     // treats each character as a byte of the compared pattern.
     // synthetic buffer with two matches of the same signature
     const unsigned char buf[] = {0x10, 0xA9, 0x4A, 0x11, 0x22, 0x60,
@@ -491,8 +492,6 @@ static void TestSectionScanAndModuleScan()
     // VirtualSize == 0 gives an empty scan range, so even a present section
     // cannot match (SectionScan uses Misc.VirtualSize, not SizeOfRawData)
     auto emptySection = BuildDriverPe();
-    reinterpret_cast<_IMAGE_NT_HEADERS64*>(emptySection.data() + 0x40)
-        ->OptionalHeader.DataDirectory[0] = {0x1000, 0x100};
     auto* sec = reinterpret_cast<_IMAGE_SECTION_HEADER*>(
         reinterpret_cast<uint8_t*>(&reinterpret_cast<_IMAGE_NT_HEADERS64*>(
             emptySection.data() + 0x40)->OptionalHeader) + sizeof(_IMAGE_OPTIONAL_HEADER64));
@@ -562,7 +561,7 @@ static void TestStringsHeader()
 }
 
 // ===========================================================================
-// 4. Lib/pure.h — kernel-side pure helpers
+// 4. Lib/pure.h - kernel-side pure helpers
 // ===========================================================================
 
 static void TestWideEqualsIgnoreCase()
@@ -618,7 +617,5 @@ static void RunDriverUnitTests()
 int main()
 {
     RunDriverUnitTests();
-    std::printf("\n==== kf_driver_tests: %u passed, %u failed ====\n",
-                g_Pass, g_Fail);
-    return g_Fail ? 1 : 0;
+    return Summary("kf_driver_tests");
 }

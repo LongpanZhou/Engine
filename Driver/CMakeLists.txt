@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.22)
 project(Driver)
 
 # Language standard: 23 comes from wdk_add_driver (CXX_STANDARD 23 + REQUIRED).
@@ -153,23 +153,23 @@ target_compile_definitions(Driver
 )
 
 # Size/codegen flags. The vendor already supplies -O3; -Os replaces it.
-target_compile_options(Driver
-        PRIVATE -Os
-        PRIVATE -flto
-        PRIVATE -ffunction-sections
-        PRIVATE -fdata-sections
-        PRIVATE -fno-unwind-tables
-        PRIVATE -fno-asynchronous-unwind-tables
-        PRIVATE -g0
-        PRIVATE -fno-ident
-        PRIVATE -falign-functions=1
-        PRIVATE -falign-loops=1
+target_compile_options(Driver PRIVATE
+        -Os
+        -flto
+        -ffunction-sections
+        -fdata-sections
+        -fno-unwind-tables
+        -fno-asynchronous-unwind-tables
+        -g0
+        -fno-ident
+        -falign-functions=1
+        -falign-loops=1
 )
 
-target_link_options(Driver
-        PRIVATE -Wl,--subsystem,native
-        PRIVATE -Wl,--gc-sections
-        PRIVATE -Wl,--icf=all
-        PRIVATE -Wl,--strip-all
-        PRIVATE -flto
+target_link_options(Driver PRIVATE
+        -Wl,--subsystem,native
+        -Wl,--gc-sections
+        -Wl,--icf=all
+        -Wl,--strip-all
+        -flto
 )

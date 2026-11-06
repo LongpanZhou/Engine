@@ -456,6 +456,5 @@ int main()
     TestJobCrypto();
     TestBatchSealFlow();
 
-    std::printf("\n==== kf_f1_job_tests: %u passed, %u failed ====\n", g_Pass, g_Fail);
-    return g_Fail ? 1 : 0;
+    return Summary("kf_f1_job_tests");
 }

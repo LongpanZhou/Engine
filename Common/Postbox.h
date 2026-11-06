@@ -8,20 +8,20 @@
 constexpr uint64_t POSTBOX_BUILD_HASH = 0x9061d574d28ac4b2ull;   // FNV-1a of Driver.sys
 #endif
 
-// Postbox: the driver <-> client mailbox described in out/research/AC-25_channel.md.
+// Postbox: driver <-> client mailbox protocol.
 //
 // The client owns one private committed page (or a heap block). The driver reads and
-// writes it through the target CR3; there is no section, handle, name, or dedicated
-// thread on the kernel side. One request is outstanding at a time:
+// writes it through the target CR3; the kernel side has no section or name. One
+// request is outstanding at a time:
 //
 //   client: fill Op/Pid/Address/Size and the body, derive/seal, then Seq++ (release)
-//   driver: poll on its timer, verify the tag, execute, write Mac/Status/Ack = Seq
+//   driver: poll on its event or timer, verify the tag, execute, write Mac/Status/Ack = Seq
 //   client: wait for Ack == Seq, verify the response tag, then read Status and the body
 //
-// Version 3 uses ChaCha20 for Op/Pid/Size/Address and the body, and 128-bit SipHash-2-4
-// tags for requests/responses. The client CSPRNG key reaches the loader through the PBX1 section
-// handoff; the driver derives and wipes. This is authenticated transport, not a trust
-// boundary against a kernel AC or an in-process DLL.
+// ChaCha20 seals the 0x38-byte control block (Seq..BufferVa) and the body; 128-bit
+// SipHash-2-4 tags authenticate requests and responses. The client CSPRNG key reaches
+// the loader through the PBX1 section handoff; the driver derives and wipes it. This is
+// authenticated transport, not a trust boundary against a kernel AC or an in-process DLL.
 //
 // The opt-in POSTBOX_NMI build adds a constructed-IDT NMI gate (Driver/PostboxNmi.*)
 // and the pb_nmi op; it does not change the mailbox or config layout.
@@ -219,10 +219,9 @@ struct PostboxConfig
 // loader command line. The section is page-granular and is deleted when the last
 // handle closes.
 //
-// CreateTime is not independently verified by the loader any more (that needed a
-// process handle + GetProcessTimes). The driver re-checks it with
-// PsGetProcessCreateTimeQuadPart before it touches the mailbox (Postbox.cpp), so
-// a forged record only fails PostboxStart.
+// The loader does not verify CreateTime against the client process. The driver
+// re-checks it with PsGetProcessCreateTimeQuadPart before it touches the mailbox
+// (Postbox.cpp), so a forged record only fails PostboxStart.
 constexpr uint32_t PostboxSectionHandoffMagic = 0x31584250;   // "PBX1"
 constexpr uint32_t PostboxSectionHandoffVersion = 2;
 constexpr uint32_t PostboxSectionBytes = 0x1000;              // one page
@@ -246,7 +245,7 @@ struct alignas(8) PostboxSectionHandoff
     uint32_t Reserved;              // PostboxSectionState* handshake state
     uint64_t MailboxVa;             // user VA of the mailbox (8-byte aligned)
     uint64_t SessionId;             // per-session random ID
-    uint64_t CreateTime;            // client process creation time, diagnostic
+    uint64_t CreateTime;            // client process creation time (copied to PostboxConfig)
     uint8_t Key[32];                // master key; zero until LOADER_READY
 };
 static_assert(sizeof(PostboxSectionHandoff) == 0x48, "PostboxSectionHandoff layout changed");
@@ -320,8 +319,7 @@ inline uint32_t PostboxResponseBodyLen(int32_t Status, uint32_t Op, uint32_t Siz
 }
 
 // ---------------------------------------------------------------------------
-// PostboxPollAttached decision rules, extracted so the host tests can exercise
-// every branch without a live client mailbox.
+// Pure decision rules for PostboxPollAttached; shared with the host tests.
 // ---------------------------------------------------------------------------
 
 enum class PostboxSeqVerdict
@@ -368,9 +366,9 @@ inline bool PostboxRequestShapeOk(bool KnownOp, bool ZeroBodyOp, uint32_t Op,
     return KnownOp && SizeOk && !(SameSeq && Op != pb_stop);
 }
 
-// Post-MAC read/write range check: the target must be a user VA below
-// MmUserProbeAddress, the size must fit the stage, and a write must not
-// overlap the mailbox header (it would clobber Seq/Ack/Status mid-request).
+// Post-MAC read/write range check: the target and body buffer must be user VAs
+// below MmUserProbeAddress and fit the stage; a write target and the body buffer
+// must not overlap the mailbox header (that would clobber Seq/Ack/Status).
 inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
                                   uint64_t BufferVa, uint64_t MailboxVa,
                                   uint32_t StageBytes)
@@ -389,15 +387,6 @@ inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
                                       BufferVa < MailboxVa + PostboxBytes &&
                                       BufferVa + Size > MailboxVa;
     return InRange && BufferRange && !OverlapsHeader && !BufferOverlapsHeader;
-}
-
-// Legacy test overload: the API without a separate body VA. Use a harmless
-// user buffer so the target/mailbox checks remain the ones under test.
-inline bool PostboxRequestRangeOk(uint32_t Op, uint32_t Size, uint64_t Address,
-                                  uint64_t MailboxVa, uint32_t StageBytes)
-{
-    constexpr uint64_t kLegacyBodyVa = 0x20000;
-    return PostboxRequestRangeOk(Op, Size, Address, kLegacyBodyVa, MailboxVa, StageBytes);
 }
 
 inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)

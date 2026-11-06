@@ -1,6 +1,6 @@
 #pragma once
 // ---------------------------------------------------------------------------
-// Engine-ci/User/pure.h — PostboxClient helpers with no Win32 calls: argument
+// Engine-ci/User/pure.h - PostboxClient helpers with no Win32 calls: argument
 // parsing and stop policy.
 // ---------------------------------------------------------------------------
 #include <cstdint>

@@ -1,9 +1,9 @@
 // Postbox client: userspace side of the mailbox protocol. The mailbox is a private
-// page in this process; the request loop does not touch the section or any
-// cross-process API. Bootstrap passes {pid, VA, key, session, create time} to the
-// loader through one unnamed pagefile-backed section handle. The client spawns the
-// loader as a child with only that handle inherited; there is no named Local\ object
-// and no loader-side OpenFileMapping.
+// page in this process; request I/O uses no cross-process API. Bootstrap passes
+// {pid, VA, key, session, create time} to the loader through one unnamed
+// pagefile-backed section handle. The client spawns the loader as a child with only
+// the handoff and std handles inherited; there is no named Local\ object and no
+// loader-side OpenFileMapping.
 #include <windows.h>
 #include <bcrypt.h>
 #include <cstddef>
@@ -346,14 +346,14 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     Req.SessionId = S.SessionId;
     Req.BufferVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Data));
 
-    if (Op == pb_write && Size != 0)
-        pb::SealRequestBody(Data, Size, S.Keys, S.SessionId, Nonce);
+    const uint32_t BodyLen = PostboxRequestBodyLen(Op, Size);
+    if (BodyLen != 0)
+        pb::SealRequestBody(Data, BodyLen, S.Keys, S.SessionId, Nonce);
 
     pb::SealRequestHeader(reinterpret_cast<uint8_t*>(&Req), S.Keys, S.SessionId, Nonce);
     uint8_t Tag[16];
     pb::MacRequestTag(Tag, S.Keys, S.SessionId, Seq, Nonce, Op,
-                      reinterpret_cast<const uint8_t*>(&Req), Data,
-                      Op == pb_write ? Size : 0);
+                      reinterpret_cast<const uint8_t*>(&Req), Data, BodyLen);
     std::memcpy(Req.Mac, Tag, sizeof(Tag));
     std::memcpy(Header, &Req, sizeof(Req));
     MemoryBarrier();
@@ -394,27 +394,8 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
             continue;
         }
 
-        if (VerifiedStatus == 0)
-        {
-            if (Op == pb_read && Size != 0)
-                pb::OpenResponseBody(Data, Size, S.Keys, S.SessionId, Nonce);
-#ifdef NMI_PROBE
-            else if (Op == pb_nmi_probe)
-                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxNmiProbeResult)),
-                                     S.Keys, S.SessionId, Nonce);
-            else if (Op == pb_nmi_status)
-                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxNmiStatus)),
-                                     S.Keys, S.SessionId, Nonce);
-#endif
-#ifdef STACK_PROBE
-            else if (Op == pb_stack_probe)
-                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(PostboxStackProbeResult)),
-                                     S.Keys, S.SessionId, Nonce);
-#endif
-            else if (Op == pb_nmi)
-                pb::OpenResponseBody(Data, static_cast<uint32_t>(sizeof(uint64_t)), S.Keys,
-                                     S.SessionId, Nonce);
-        }
+        if (ResponseBodyLen != 0)
+            pb::OpenResponseBody(Data, ResponseBodyLen, S.Keys, S.SessionId, Nonce);
         S.Status = VerifiedStatus;
         return true;
     }
@@ -431,11 +412,10 @@ static void StopBestEffort(PostboxHeader* Header, uint8_t* Data, ClientSession& 
         (void) Submit(Header, Data, S, pb_stop, 0, 0, 1000, Plan.Seq);
 }
 
-// Keepalive hold: the driver stays on its fast timer, but no bulk/read requests are
-// issued, so the mailbox is quiet except for pings. Hold runs
-// only after the first ping/ACK, i.e. after the loader's bootstrap has already completed.
-// Ping mode is also a liveness probe; a failure tears the session down like any other
-// request failure.
+// Keepalive hold: the driver stays in its poll loop, but no bulk/read requests are
+// issued, so the mailbox is quiet except for pings. Hold runs only after the first
+// ping/ACK, i.e. after the loader's bootstrap has completed. Ping mode is also a
+// liveness probe; a failure tears the session down like any other request failure.
 static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
                         uint32_t HoldMs, uint32_t HoldPingMs)
 {
@@ -691,9 +671,9 @@ int PostboxClientMain(int argc, char** argv)
         VirtualFree(RoPage, 0, MEM_RELEASE);
     }
 
-    // Bulk path: exercises ~9 pages of the 16-page mailbox and a multi-page CopyVirtualMemory.
-    static uint8_t Pattern[0x8000];
-    static uint8_t Bulk[0x8000];
+    // Bulk path: exercises the full body limit and a multi-page CopyVirtualMemory.
+    static uint8_t Pattern[PostboxDataMax];
+    static uint8_t Bulk[PostboxDataMax];
     for (uint32_t i = 0; i < sizeof(Pattern); ++i)
         Pattern[i] = static_cast<uint8_t>(i * 7 + 3);
     std::memset(Bulk, 0, sizeof(Bulk));
@@ -917,8 +897,8 @@ int PostboxClientMain(int argc, char** argv)
     }
 #endif
 
-    // Hold runs after the functional tests but before pb_stop, so the driver
-    // keeps its fast timer for the duration.
+    // Hold runs after the functional tests but before pb_stop, so the driver keeps
+    // its poll loop running for the duration.
     if (Options.HoldMs != 0)
     {
         if (!HoldSession(Header, Data, S, Options.HoldMs, Options.HoldPingMs))
@@ -971,4 +951,10 @@ int PostboxClientMain(int argc, char** argv)
         g_Event = nullptr;
     }
     return S.Status == 0 ? 0 : 1;
+}
+
+// Process entry point for the client binary.
+int main(int argc, char** argv)
+{
+    return PostboxClientMain(argc, argv);
 }

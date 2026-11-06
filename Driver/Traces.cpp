@@ -43,7 +43,7 @@ address ResolveKernelSymbol(const char *Name)
     return FindFuncExports(Nt, Name);
 }
 
-// Batch variant: one walk of ntoskrnl's export table resolves every name at once — the single
+// Batch variant: one walk of ntoskrnl's export table resolves every name at once - the single
 // variant above re-walks the whole table per symbol. Names[i] lands in Results[i]; a name
 // not exported leaves that slot null
 static void ResolveKernelSymbols(const char *const *Names, address *Results, uint32_t Count)
@@ -154,6 +154,16 @@ static bool IsValidTraceTarget(const _UNICODE_STRING* Target)
            Target->Length <= MaxPiDDBCacheNameBytes &&                // same bound the cleaners used
            Target->MaximumLength >= Target->Length &&
            IsKernelPointer((uint64_t) Target->Buffer);
+}
+
+// A PiDDB record name is well formed: even bounded length, capacity covers it, and a non-empty
+// name has a kernel-resident buffer. A zero-length name is legal here (the walkers treat it as
+// non-matching, not as damage).
+static bool IsPlausiblePiDDBEntryName(const _UNICODE_STRING& Name)
+{
+    return !(Name.Length & 1) && Name.Length <= MaxPiDDBCacheNameBytes &&
+           Name.MaximumLength >= Name.Length &&
+           (!Name.Length || IsKernelPointer((uint64_t) Name.Buffer));
 }
 
 // Reads a header field without forming a misaligned typed pointer: the table base is only known to be
@@ -313,9 +323,7 @@ static bool ForEachPiDDBEntry(_LIST_ENTRY* Head, F Visitor)
         // torn or malformed entry would read garbage as pointers
         auto Entry = (_PiDDB_CACHE_ENTRY *) Link;
         if (!IsKernelPointer((uint64_t) Link->Flink) ||
-            (Entry->DriverName.Length & 1) || Entry->DriverName.Length > MaxPiDDBCacheNameBytes ||
-            Entry->DriverName.MaximumLength < Entry->DriverName.Length ||
-            (Entry->DriverName.Length && !IsKernelPointer((uint64_t) Entry->DriverName.Buffer)))
+            !IsPlausiblePiDDBEntryName(Entry->DriverName))
         {
             print(WARN("PiDDB: malformed entry %p, walk stopped"), (void *) Entry);
             return false;
@@ -522,11 +530,7 @@ bool ClearPiDDBCache(const _UNICODE_STRING* Target, uint32_t Timestamp)
         _LIST_ENTRY* Next = Link->Flink;
 
         if (!IsKernelPointer((uint64_t) Next) ||
-            (Entry->DriverName.Length & 1) ||
-            Entry->DriverName.Length > MaxPiDDBCacheNameBytes ||
-            Entry->DriverName.MaximumLength < Entry->DriverName.Length ||
-            (Entry->DriverName.Length &&
-             (!Entry->DriverName.Buffer || !IsKernelPointer((uint64_t) Entry->DriverName.Buffer))))
+            !IsPlausiblePiDDBEntryName(Entry->DriverName))
         {
             print(WARN("PiDDB: malformed entry %p, clean stopped"), (void *) Entry);
             ListOk = false;
@@ -610,11 +614,7 @@ static bool VerifyPiDDBTree(void* Table, const _UNICODE_STRING* Name, uint32_t T
         auto Node = (_PiDDB_AVL_NODE *) Item.Node;
         auto Entry = (_PiDDB_CACHE_ENTRY *) ((uintptr_t) Node + PiDDBAvlUserDataOffset);
 
-        if ((Entry->DriverName.Length & 1) ||
-            Entry->DriverName.Length > MaxPiDDBCacheNameBytes ||
-            Entry->DriverName.MaximumLength < Entry->DriverName.Length ||
-            (Entry->DriverName.Length &&
-             (!Entry->DriverName.Buffer || !IsKernelPointer((uint64_t) Entry->DriverName.Buffer))))
+        if (!IsPlausiblePiDDBEntryName(Entry->DriverName))
         {
             print(ERROR("VerifyPiDDB: malformed tree entry %p"), (void *) Entry);
             return false;
@@ -1092,8 +1092,8 @@ constexpr uint32_t HashBucketEntryHashSize = 20;
 constexpr uint32_t MaxHashBucketEntries = 0x800;
 constexpr uint32_t HashBucketHeadCount = 2;
 
-// ci.dll's base from the kernel module list; needs this driver's loader entry relinked, which both call
-// sites guarantee
+// ci.dll's base from the kernel module list. EnumerateKProcess walks PsLoadedModuleList directly,
+// so the lookup does not depend on this driver's own loader entry being linked
 static address FindCiBase()
 {
     address Cached = nullptr;
@@ -1893,10 +1893,6 @@ bool CleanDriverTraces(win::DRIVER_OBJECT* DriverObject)
     return PiDDB && MmU && Hash && WdF;
 }
 
-// The same four cleaners against an explicitly named image rather than this driver's loader entry. The
-// manual-map path uses it to remove the staged provider's records while the provider is still resident.
-// Timestamp 0 keeps the PiDDB match strictly name-based: PiDDBEntryIsTarget only compares timestamps
-// when the value is non-zero, so an unknown timestamp never acts as a wildcard
 #ifdef DEBUG
 // Debug-only self-test: after CleanDriverTraces has run, a second clear pass on
 // the now-empty PiDDB / MmUnloadedDrivers / CI hash-bucket / WdFilter state must
@@ -1930,6 +1926,11 @@ bool VerifyEmptyTraceState(win::DRIVER_OBJECT* DriverObject)
 }
 #endif
 
+// The same four cleaners against an explicitly named image rather than this driver's loader entry.
+// A manual-mapped run of this build uses it to remove the staged provider's records while the
+// provider is still resident. Timestamp 0 keeps the PiDDB match strictly name-based:
+// PiDDBEntryIsTarget only compares timestamps when the value is non-zero, so an unknown timestamp
+// never acts as a wildcard
 bool CleanExtraTraces(const _UNICODE_STRING* Target)
 {
     // The manual-map second parameter is only a candidate: require the structure itself to be

@@ -159,7 +159,7 @@ address SignatureScan(const void *StartAddress, const void *EndAddress, const ch
     }
 
     // First-byte reject: the earliest non-wildcard byte of the signature. A position where it differs
-    // cannot match, so the full compare only runs where it hits — for a concrete first byte roughly
+    // cannot match, so the full compare only runs where it hits - for a concrete first byte roughly
     // one position in 256. The whole compare below is still what decides, so the leftmost match is
     // unchanged. An all-wildcard signature (First == size) keeps matching at the first position,
     // exactly as before

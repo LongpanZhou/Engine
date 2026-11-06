@@ -16,7 +16,7 @@
 // Nonces are domain-separated 12-byte values built from the 64-bit batch nonce:
 //   request batch  -> kJobBatchRequestDomain
 //   result batch   -> kJobBatchResultDomain
-//   job data       -> kJobDataDomainBase | (job index, op)
+//   job data       -> JobDataDomain(index, op)
 // Each data region uses the job's nonce and a block counter derived from the
 // byte offset, so chunked copies continue one keystream without reuse.
 

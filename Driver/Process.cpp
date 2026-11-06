@@ -130,8 +130,8 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
     print(INFO("Target EProcess Name: %ws"), ProcessName);
     print(INFO("Target PID: %p"), PID);
 
-    // Get system default EProcess n ListEntry from the loader-resolved data
-    // export; the product image has no PsInitialSystemProcess IAT slot.
+    // Get system default EProcess and ListEntry from the loader-resolved data
+    // export; the Postbox image has no PsInitialSystemProcess IAT slot.
     const uint64_t PsInitial = MemPsInitialSystemProcess();
     if (!PsInitial) return nullptr;
     _EPROCESS *Process = *(_EPROCESS **) (uintptr_t) PsInitial;

@@ -107,7 +107,7 @@ bool MapInDedicatedTable(address PhysicalAddress, T &&Callback)
 constexpr int MaxTablesPerMapping = 16;
 
 // Forward declarations: the walk's table lookups go through GetVirtualAddress, whose extractor chain sits
-// on the accessors defined below — the dependency cycle cannot be ordered away in the unity build
+// on the accessors defined below - the dependency cycle cannot be ordered away in the unity build
 template<typename T>
 bool MapPhysicalToVirtual(address PhysicalAddress, T &&Callback, pagesize PageSize);
 
@@ -439,8 +439,8 @@ uint64_t MemPsInitialSystemProcess()
         Address = __atomic_load_n(&CachedPsInitialSystemProcess, __ATOMIC_SEQ_CST);
     return Address;
 #else
-    // Non-Postbox builds still use the import slot; the stealth target always
-    // takes the cached path above.
+    // Non-Postbox builds use the import slot; Postbox builds take the cached
+    // path above.
     return (uint64_t) (uintptr_t) __imp_PsInitialSystemProcess;
 #endif
 }
@@ -537,7 +537,7 @@ address GetNtoskrnl()
     address base = (address) ((uint64_t) (void *) __imp_PsInitialSystemProcess & ~0xFFFull);
 
     // The scan reads image pages directly, with no IsAddressValid checks: a validity walk re-enters the
-    // extractor chain while the cache is empty — unbounded recursion, kernel stack overflow, bugcheck
+    // extractor chain while the cache is empty - unbounded recursion, kernel stack overflow, bugcheck
     // 0x7F/0x8. Direct reads are safe down to the base because every page belongs to the image
 
     auto NtoskrnlFile = Decode(NtoskrnlName);
@@ -623,7 +623,7 @@ address GetNtoskrnl()
 #endif
 }
 
-// Shared body of the two extractors below: scans PAGE then .text of ntoskrnl for the instruction
+// Shared body of the two extractors below: scans .text then .PAGE of ntoskrnl for the instruction
 // signature, verifies the shl displacement byte at Match + GuardOffset, and reads the imm64 at
 // Match + 2 (must be a canonical kernel pointer). The caller does the caching
 template<size_t N>
@@ -1005,8 +1005,8 @@ static uint32_t VerifyOneAddress(address Va, cr3 SystemCR3, const char *What)
 }
 
 // Write path on stack memory, so no kernel or image data is touched: a pattern goes in through the
-// physical mapper and through CopyVirtualMemory (the same path the command hook uses) and comes back
-// out through a direct read both times. Returns the number of failed checks
+// physical mapper and through CopyVirtualMemory, then comes back out through a direct read both
+// times. Returns the number of failed checks
 static uint32_t VerifyWritePath(cr3 SystemCR3)
 {
     uint8_t Expected[64];
@@ -1041,9 +1041,9 @@ static uint32_t VerifyWritePath(cr3 SystemCR3)
 
     memcpy(Scratch, Zeros, sizeof(Scratch));
 
-    // CopyVirtualMemory, the same path the NtCompareSigningLevels commands take (same address space
-    // here; the hook's cross-process case is the same code with a second CR3). It chunks across
-    // pages itself, so the full 64 bytes can go in one call
+    // CopyVirtualMemory walks both address spaces through AccessVirtualMemory; here both point at the
+    // same CR3. A cross-process copy is the same code with a second CR3. It chunks across pages
+    // itself, so the full 64 bytes can go in one call
     address Src = address((uint64_t) (void *) Expected);
     if (!CopyVirtualMemory(Src, SystemCR3, Va, SystemCR3, sizeof(Expected)) ||
         memcmp(Scratch, Expected, sizeof(Expected)))

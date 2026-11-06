@@ -20,14 +20,14 @@
 #ifdef POSTBOX_JOB
 
 // Each data transfer goes through a kernel stack chunk, so a 64 KiB job never
-// needs a pool allocation. The chunk is 64-byte aligned; ChaCha20 counters are
-// derived from the byte offset.
+// needs a pool allocation. The chunk size is a multiple of the ChaCha20 block
+// size, so the byte offset stays block-aligned across chunks.
 constexpr uint32_t PostboxJobChunkBytes = 0x400;
 
-// The job path needs seven resolved routines. Copy them to the stack and zero
-// the .data slots before the first copy so a .data scan during the batch does
-// not find the routine table. The persistent channel's state-page move does not
-// run in job mode.
+// The job path needs seven resolved routines. Copy them from the loader-owned
+// config into one stack table; both the config copy and the table are wiped
+// before returning, so neither remains resident after the entry. The persistent
+// channel's state-page move does not run in job mode.
 struct PostboxJobImports
 {
     FnPsGetCurrentProcess PsGetCurrentProcess;
@@ -327,7 +327,6 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     PostboxWipe(&Current, sizeof(Current));
     PostboxWipe(Chunk, sizeof(Chunk));
     PostboxWipe(&Keys, sizeof(Keys));
-    KeysReady = false;
     PostboxWipe(&Batch, sizeof(Batch));
     PostboxWipe(&Imports, sizeof(Imports));
     PostboxWipe(&Cfg, sizeof(Cfg));

@@ -6,9 +6,9 @@
 // that produced 0x3B (0xC0000005) in KiSystemServiceExit.
 //
 // The gate is an IDT hook: the IDTR and constructed table are observable,
-// PatchGuard may check the IDT, and CMake keeps POSTBOX_NMI default OFF and
-// forbidden in the stealth profile. The default build keeps the stock IDT and
-// uses the callback-list sanitizer.
+// PatchGuard may check the IDT, and CMake keeps POSTBOX_NMI default OFF; job-only
+// builds reject it. The default build keeps the stock IDT and uses the
+// callback-list sanitizer.
 //
 // Install saves the Windows NMI gate, installs a copy of the IDT with vector 2
 // pointing at an assembly trampoline, and chains every non-self-test NMI back to
@@ -54,8 +54,8 @@ static PostboxIdtr* PostboxOldIdt = nullptr;
 static bool PostboxIdtIndependent = false;
 static uint64_t PostboxNmiInstalledMask = 0;
 
-// Referenced by PostboxNmi.S. used/noinline keep LTO from dropping the entry
-// points that the non-LTO assembly object resolves against.
+// PostboxNmi.S defines the stub by name and reads the chained handler slot.
+// `used` keeps that slot emitted for the assembly object under LTO.
 extern "C" void PostboxNmiStub();
 extern "C" __attribute__((used)) uint64_t PostboxOriginalNmiHandler = 0;
 
@@ -382,11 +382,7 @@ static bool PostboxNmiResolve()
     if (!Functions[11] || !Functions[12])
         print(WARN("PostboxNmi: NMI callback exports missing; accounted storm unavailable"));
 
-    for (uint32_t i = 0; i < 13; ++i)
-    {
-        volatile char* p = Decoded[i];
-        for (uint32_t j = 0; j < 40; ++j) p[j] = 0;
-    }
+    PostboxWipe(Decoded, sizeof(Decoded));
 
     g_KeQueryActiveProcessors = Functions[0];
     g_KeQueryActiveProcessorCountEx = Functions[7];
@@ -401,9 +397,8 @@ static bool PostboxNmiResolve()
     g_KeAddProcessorAffinityEx = Functions[10];
     g_KeRegisterNmiCallback = Functions[11];
     g_KeDeregisterNmiCallback = Functions[12];
-    return Ok && g_KeQueryActiveProcessors && g_KeQueryActiveProcessorCountEx &&
-           g_KeSetSystemAffinityThreadEx && g_KeRevertToUserAffinityThreadEx &&
-           g_KeGetCurrentProcessorNumberEx && g_KeStallExecutionProcessor;
+    // Ok already requires every non-optional pointer assigned above.
+    return Ok;
 }
 
 static bool PostboxNmiRestore(const uint64_t Mask, uint64_t Active)
@@ -693,8 +688,9 @@ static bool PostboxNmiQuiesceAndZero()
 
     // Leave PostboxOriginalNmiHandler pointing at nt!KiNmiInterrupt. A stub that
     // started before the IDTR restore may still execute `jmp *handler`; zeroing it
-    // would turn a rare in-flight NMI into a jump to NULL. The table/old IDTRs are
-    // zeroed, and the counters/last RIP/CS are diagnostic residue.
+    // would turn a rare in-flight NMI into a jump to NULL. The counters and last
+    // RIP/CS are cleared first; PostboxNmiFreeState then wipes the table and
+    // saved IDTRs.
     __atomic_store_n(&PostboxNmiTicks, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&PostboxNmiHandled, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&PostboxNmiLastRip, 0, __ATOMIC_RELAXED);

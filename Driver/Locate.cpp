@@ -1,6 +1,6 @@
-// Locate-by-signature helpers shared by the memory extractors, the hook, and
-// the trace cleaners: the .text-then-.PAGE image scan and the rip-relative
-// displacement resolve. This file follows Strings.h in the unity order.
+// Locate-by-signature helpers shared by the memory extractors and the trace
+// cleaners: the .text-then-.PAGE image scan and the rip-relative displacement
+// resolve. This file follows Strings.h in the unity order.
 
 // rip-relative reference -> absolute address: disp32 sits at OffsetOffset, the
 // instruction ends after InstructionSize bytes.

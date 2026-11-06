@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Engine-ci/tests/host/postbox_crypto_tests.cpp
 //
-// Host-side unit tests for Engine-ci/Common/PostboxCrypto.h — the
+// Host-side unit tests for Engine-ci/Common/PostboxCrypto.h - the
 // authenticated-mailbox crypto layer (ChaCha20, SipHash-2-4, key schedule,
 // request/response MACs, seal/open helpers, header field accessors).
 //
@@ -53,6 +53,13 @@ struct Canon
     void Raw(const void* p, size_t n) { memcpy(Bytes + N, p, n); N += n; }
 };
 
+// Expected tag from the independent canonical bytes: two SipHash halves.
+static void ExpectedMac(uint8_t (&Out)[16], const pb::PostboxKeys& Keys, const Canon& Input)
+{
+    pb::Store64LE(Out, pb::SipHash24(Keys.SipKey0, Input.Bytes, Input.N));
+    pb::Store64LE(Out + 8, pb::SipHash24(Keys.SipKey1, Input.Bytes, Input.N));
+}
+
 // ===========================================================================
 // 1. Primitive reference vectors
 // ===========================================================================
@@ -92,7 +99,7 @@ static void TestSipHashIncremental()
 
 static void TestChaCha20BlockRfc8439()
 {
-    // RFC 8439 section 2.3.2 — ChaCha20 block function test vector:
+    // RFC 8439 section 2.3.2 - ChaCha20 block function test vector:
     // key 00..1F, nonce 00 00 00 09 00 00 00 4A 00 00 00 00, counter 1.
     // This is the independent check for the quarter-round and state layout.
     const uint8_t key[32] = {
@@ -501,6 +508,25 @@ static RequestFixture MakeRequestFixture()
     return f;
 }
 
+// Independent request canonical input for a given body length. A read request
+// passes 0 and does not append the body.
+static Canon EncodeRequestCanon(const RequestFixture& f, uint32_t BodyLen)
+{
+    Canon C;
+    C.U8(pb::kMacRequestDomainVersion);              // 0x11
+    C.U8(0);                                         // flags
+    C.U16(0);                                        // reserved
+    C.U64(f.SessionId);
+    C.U32(f.Seq);
+    C.U64(f.Nonce64);
+    C.U32(BodyLen);
+    C.U32(pb::kHeaderCipherBytes);                   // headerLen = 0x38
+    C.Raw(f.Header + pb::kHeaderCipherOffset, pb::kHeaderCipherBytes);
+    if (BodyLen)
+        C.Raw(f.Body, BodyLen);
+    return C;
+}
+
 static void TestMacRequestCanonicalBytes()
 {
     // Independently encode the canonical request input from the spec in
@@ -510,21 +536,9 @@ static void TestMacRequestCanonicalBytes()
     // MacRequestInit cannot pass.
     RequestFixture f = MakeRequestFixture();
 
-    Canon canon;
-    canon.U8(pb::kMacRequestDomainVersion);          // 0x11
-    canon.U8(0);                                     // flags
-    canon.U16(0);                                    // reserved
-    canon.U64(f.SessionId);
-    canon.U32(f.Seq);
-    canon.U64(f.Nonce64);
-    canon.U32(sizeof(f.Body));                       // bodyLen (pb_write)
-    canon.U32(pb::kHeaderCipherBytes);               // headerLen = 20
-    canon.Raw(f.Header + pb::kHeaderCipherOffset, pb::kHeaderCipherBytes);
-    canon.Raw(f.Body, sizeof(f.Body));
-
+    const Canon canon = EncodeRequestCanon(f, sizeof(f.Body));
     uint8_t expected[16];
-    pb::Store64LE(expected, pb::SipHash24(f.Keys.SipKey0, canon.Bytes, canon.N));
-    pb::Store64LE(expected + 8, pb::SipHash24(f.Keys.SipKey1, canon.Bytes, canon.N));
+    ExpectedMac(expected, f.Keys, canon);
 
     uint8_t tag[16];
     pb::MacRequestTag(tag, f.Keys, f.SessionId, f.Seq, f.Nonce64, pb_write,
@@ -532,19 +546,9 @@ static void TestMacRequestCanonicalBytes()
     CHECK(memcmp(tag, expected, 16) == 0);
 
     // a read request must use bodyLen 0 in the canonical input
-    Canon readCanon;
-    readCanon.U8(pb::kMacRequestDomainVersion);
-    readCanon.U8(0);
-    readCanon.U16(0);
-    readCanon.U64(f.SessionId);
-    readCanon.U32(f.Seq);
-    readCanon.U64(f.Nonce64);
-    readCanon.U32(0);
-    readCanon.U32(pb::kHeaderCipherBytes);
-    readCanon.Raw(f.Header + pb::kHeaderCipherOffset, pb::kHeaderCipherBytes);
+    const Canon readCanon = EncodeRequestCanon(f, 0);
     uint8_t expectedRead[16];
-    pb::Store64LE(expectedRead, pb::SipHash24(f.Keys.SipKey0, readCanon.Bytes, readCanon.N));
-    pb::Store64LE(expectedRead + 8, pb::SipHash24(f.Keys.SipKey1, readCanon.Bytes, readCanon.N));
+    ExpectedMac(expectedRead, f.Keys, readCanon);
     uint8_t readTag[16];
     pb::MacRequestTag(readTag, f.Keys, f.SessionId, f.Seq, f.Nonce64, pb_read,
                       f.Header, f.Body, sizeof(f.Body));
@@ -631,8 +635,7 @@ static void TestMacResponseCanonicalBytes()
     canon.Raw(body, sizeof(body));
 
     uint8_t expected[16];
-    pb::Store64LE(expected, pb::SipHash24(keys.SipKey0, canon.Bytes, canon.N));
-    pb::Store64LE(expected + 8, pb::SipHash24(keys.SipKey1, canon.Bytes, canon.N));
+    ExpectedMac(expected, keys, canon);
 
     uint8_t tag[16];
     pb::MacResponseTag(tag, keys, sessionId, seq, ack, status, nonce64, pb_read,
@@ -701,7 +704,7 @@ static void TestMacResponseCoverage()
 }
 
 // ===========================================================================
-// 8. Header accessors — LE round trips
+// 8. Header accessors - LE round trips
 // ===========================================================================
 
 static void TestHeaderAccessors()
@@ -820,21 +823,22 @@ static void TestPollDecisionRules()
 
     // post-MAC range: user VA bound, stage bound, write/header overlap
     const uint64_t Mailbox = 0x10000;
-    CHECK(PostboxRequestRangeOk(pb_ping, 0, 0, Mailbox, Stage));
-    CHECK(!PostboxRequestRangeOk(pb_read, 4, 0, Mailbox, Stage));
-    CHECK(PostboxRequestRangeOk(pb_read, 4, 0x1000, Mailbox, Stage));
-    CHECK(!PostboxRequestRangeOk(pb_read, 4, PostboxUserLimit, Mailbox, Stage));
-    CHECK(!PostboxRequestRangeOk(pb_read, Stage + 1, 0x1000, Mailbox, Stage));
+    const uint64_t Body = 0x20000;
+    CHECK(PostboxRequestRangeOk(pb_ping, 0, 0, Body, Mailbox, Stage));
+    CHECK(!PostboxRequestRangeOk(pb_read, 4, 0, Body, Mailbox, Stage));
+    CHECK(PostboxRequestRangeOk(pb_read, 4, 0x1000, Body, Mailbox, Stage));
+    CHECK(!PostboxRequestRangeOk(pb_read, 4, PostboxUserLimit, Body, Mailbox, Stage));
+    CHECK(!PostboxRequestRangeOk(pb_read, Stage + 1, 0x1000, Body, Mailbox, Stage));
 
     // strict bound: Address + Size must stay below PostboxUserLimit
-    CHECK(PostboxRequestRangeOk(pb_read, 1, PostboxUserLimit - 2, Mailbox, Stage));
-    CHECK(!PostboxRequestRangeOk(pb_read, 1, PostboxUserLimit - 1, Mailbox, Stage));
+    CHECK(PostboxRequestRangeOk(pb_read, 1, PostboxUserLimit - 2, Body, Mailbox, Stage));
+    CHECK(!PostboxRequestRangeOk(pb_read, 1, PostboxUserLimit - 1, Body, Mailbox, Stage));
 
-    // a write overlapping the 0x40-byte header is rejected; a read is not
-    CHECK(!PostboxRequestRangeOk(pb_write, 0x30, 0x10020, Mailbox, Stage));
-    CHECK(PostboxRequestRangeOk(pb_read, 0x30, 0x10020, Mailbox, Stage));
-    CHECK(PostboxRequestRangeOk(pb_write, 0x20, Mailbox - 0x20, Mailbox, Stage));
-    CHECK(!PostboxRequestRangeOk(pb_write, 0x21, Mailbox - 0x20, Mailbox, Stage));
+    // a write overlapping the 0x48-byte control block is rejected; a read is not
+    CHECK(!PostboxRequestRangeOk(pb_write, 0x30, 0x10020, Body, Mailbox, Stage));
+    CHECK(PostboxRequestRangeOk(pb_read, 0x30, 0x10020, Body, Mailbox, Stage));
+    CHECK(PostboxRequestRangeOk(pb_write, 0x20, Mailbox - 0x20, Body, Mailbox, Stage));
+    CHECK(!PostboxRequestRangeOk(pb_write, 0x21, Mailbox - 0x20, Body, Mailbox, Stage));
 }
 
 static void TestPageFlagsMergeAndBodyLengths()
@@ -1038,7 +1042,5 @@ int main()
     TestPollDecisionRules();
     TestPostboxConfigValid();
 
-    std::printf("\n==== kf_postbox_crypto_tests: %u passed, %u failed ====\n",
-                g_Pass, g_Fail);
-    return g_Fail ? 1 : 0;
+    return Summary("kf_postbox_crypto_tests");
 }

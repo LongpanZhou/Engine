@@ -33,5 +33,5 @@ void MemSetPreStartNtoskrnl(uint64_t Base);
 
 // Address of the ntoskrnl PsInitialSystemProcess data export (the pointer
 // variable, not the EPROCESS). Resolved from the loader-provided base; the
-// product build has no __imp_PsInitialSystemProcess IAT slot.
+// Postbox build has no __imp_PsInitialSystemProcess IAT slot.
 uint64_t MemPsInitialSystemProcess();

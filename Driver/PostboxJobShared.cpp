@@ -126,7 +126,7 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
         const bool Execute = (Flags == PostboxPageRx);
 
         uint64_t* Verify = nullptr;
-        if (!GetPteForVa(address(Va), Verify) || !Verify)
+        if (!GetPteForVa(address(Va), Verify))
         {
             print(ERROR("PostboxJob: PTE verify walk failed at %p"), (void*) (uintptr_t) Va);
             PostboxStartFailure = 27;

@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Engine-ci/tests/host/postbox_client_tests.cpp
 //
-// Host-side tests for Engine-ci/User/pure.h — the PostboxClient argument
+// Host-side tests for Engine-ci/User/pure.h - the PostboxClient argument
 // parser, stop policy, and the protocol body-length helpers shared with the
 // driver. No Win32, no BCrypt, no process/section calls.
 //
@@ -151,7 +151,5 @@ int main()
     TestStopPlan();
     TestResponseBodyLengths();
 
-    std::printf("\n==== kf_postbox_client_tests: %u passed, %u failed ====\n",
-                g_Pass, g_Fail);
-    return g_Fail ? 1 : 0;
+    return Summary("kf_postbox_client_tests");
 }

@@ -3,12 +3,12 @@
 //
 // Host-side unit tests for mapload's pure logic (no provider/KernelForge/SCM
 // traffic happens here):
-//   * mapper/map.cpp    — MapImage's helpers exercised as fragments:
+//   * mapper/map.cpp    - MapImage's helpers exercised as fragments:
 //                         RangeInImage, ApplyRelocs (+reject paths),
 //                         ResolveImports (+reject paths),
 //                         StripImportMetadata; a minimal PE image is built in
 //                         the test so the layouts are under our control.
-//   * controller/config.cpp — the mapload.json reader: Parser::ParseObject
+//   * controller/config.cpp - the mapload.json reader: Parser::ParseObject
 //                         for full/defaults/unknown-keys/number-formats/
 //                         malformed cases and LoadConfig's temp-file path.
 //
@@ -16,7 +16,7 @@
 // fragments themselves are included. The control layer (IsHvciAllowed, Log,
 // WorkspaceRoot, EnablePrivilege, ShutdownProvider, LogSetQuiet) and the
 // KernelForge foreign-memory layer (KfGetKernelProcAddress, KfHeapAlloc,
-// KfMemCopy, ...) are stubbed — the unit tests never touch real kernel
+// KfMemCopy, ...) are stubbed - the unit tests never touch real kernel
 // surfaces.
 //
 // Built and run by scripts/run-unit-tests.ps1 (Debug gate); never ships.
@@ -196,7 +196,7 @@ extern "C" {
 // ---------------------------------------------------------------------------
 
 // ===========================================================================
-// 1. mapper/map.cpp — range guard + relocations
+// 1. mapper/map.cpp - range guard + relocations
 // ===========================================================================
 
 // Minimal 64-bit PE: 64-byte DOS header at 0, NT headers at 0x40, one
@@ -366,7 +366,7 @@ static void TestApplyRelocsHighlow()
 }
 
 // ===========================================================================
-// 2. mapper/map.cpp — import resolution
+// 2. mapper/map.cpp - import resolution
 // ===========================================================================
 
 // Import descriptor for ntoskrnl.exe at dirRva with one by-name entry whose
@@ -638,7 +638,7 @@ static void TestStripImportMetadata()
 }
 
 // ===========================================================================
-// 3. controller/config.cpp — mapload.json Parser + LoadConfig
+// 3. controller/config.cpp - mapload.json Parser + LoadConfig
 // ===========================================================================
 
 static void TestConfigParserFull()
@@ -782,15 +782,23 @@ static void TestConfigParserMalformed()
     CHECK(!g.ParseObject(cfg));
 }
 
-static void TestLoadConfigTempFile()
+static std::string TempTestPath(const char* name)
 {
     char path[MAX_PATH] = {};
     GetTempPathA(MAX_PATH, path);
-    std::string file = std::string(path) + "kf_unit_test_config.json";
-    {
-        std::ofstream out(file.c_str(), std::ios::out | std::ios::trunc);
-        out << "{\"providers\": [\"pte\"], \"keep_provider\": true}";
-    }
+    return std::string(path) + name;
+}
+
+static void WriteTestText(const std::string& file, const char* text)
+{
+    std::ofstream out(file.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+    out.write(text, static_cast<std::streamsize>(strlen(text)));
+}
+
+static void TestLoadConfigTempFile()
+{
+    const std::string file = TempTestPath("kf_unit_test_config.json");
+    WriteTestText(file, "{\"providers\": [\"pte\"], \"keep_provider\": true}");
     mapload::Config cfg{};
     CHECK(mapload::LoadConfig(file, cfg));
     CHECK(cfg.loaded);
@@ -801,40 +809,32 @@ static void TestLoadConfigTempFile()
 
     // explicit request for a nonexistent file -> clean failure
     mapload::Config miss{};
-    CHECK(!mapload::LoadConfig(std::string(path) + "kf_unit_test_missing.json", miss));
+    CHECK(!mapload::LoadConfig(TempTestPath("kf_unit_test_missing.json"), miss));
     CHECK(!miss.loaded);
 }
 
 static void TestLoadConfigEdgeFiles()
 {
-    char path[MAX_PATH] = {};
-    GetTempPathA(MAX_PATH, path);
-
-    auto write = [&](const char* name, const void* data, DWORD len) {
-        std::string file = std::string(path) + name;
-        std::ofstream out(file.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
-        out.write(static_cast<const char*>(data), len);
-        return file;
-    };
-
     // UTF-8 BOM is stripped before parsing
     const char bomJson[] = "\xEF\xBB\xBF{\"keep_provider\": true}";
-    std::string f1 = write("kf_ut_bom.json", bomJson, sizeof(bomJson) - 1);
+    const std::string f1 = TempTestPath("kf_ut_bom.json");
+    WriteTestText(f1, bomJson);
     mapload::Config c1{};
     CHECK(mapload::LoadConfig(f1, c1));
     CHECK(c1.loaded && c1.keepProvider);
     DeleteFileA(f1.c_str());
 
     // empty file -> parse failure (not a JSON object)
-    std::string f2 = write("kf_ut_empty.json", "", 0);
+    const std::string f2 = TempTestPath("kf_ut_empty.json");
+    WriteTestText(f2, "");
     mapload::Config c2{};
     CHECK(!mapload::LoadConfig(f2, c2));
     CHECK(!c2.loaded);
     DeleteFileA(f2.c_str());
 
     // truncated object -> parse failure, cfg not marked loaded
-    const char badJson[] = "{";
-    std::string f3 = write("kf_ut_bad.json", badJson, sizeof(badJson) - 1);
+    const std::string f3 = TempTestPath("kf_ut_bad.json");
+    WriteTestText(f3, "{");
     mapload::Config c3{};
     CHECK(!mapload::LoadConfig(f3, c3));
     CHECK(!c3.loaded);
@@ -842,7 +842,7 @@ static void TestLoadConfigEdgeFiles()
 }
 
 // ===========================================================================
-// 3b. mapper/map.cpp — MapImage end to end (fake kernel heap)
+// 3b. mapper/map.cpp - MapImage end to end (fake kernel heap)
 // ===========================================================================
 
 // A complete PE32+ image for MapImage: headers, .text (DIR64 target + one
@@ -857,6 +857,22 @@ static void PutRot1Name(std::vector<uint8_t>& f, size_t off, const char* plain)
     for (size_t i = 0; i < n && i < 39; ++i)
         f[off + i] = static_cast<uint8_t>(plain[i] + 1);
 }
+
+// 11-slot ROT1 table shared by the MapImage fixture and FindRot1Table.
+// The scan needle (ROT1 of "KeInitialize") is in slot 10.
+static const char* const kRot1Names[11] = {
+    "KeQueryActiveProcessors",
+    "KeSetSystemAffinityThreadEx",
+    "KeRevertToUserAffinityThreadEx",
+    "KeGetCurrentProcessorNumberEx",
+    "KeStallExecutionProcessor",
+    "MmMapIoSpace",
+    "MmUnmapIoSpace",
+    "KeQueryActiveProcessorCountEx",
+    "HalSendNMI",
+    "KeInitializeAffinityEx",
+    "KeAddProcessorAffinityEx",
+};
 
 static std::vector<uint8_t> BuildMapImagePe()
 {
@@ -940,21 +956,8 @@ static std::vector<uint8_t> BuildMapImagePe()
     // .rdata: an 11-slot ROT1 table (40-byte slots). The scan needle is the
     // ROT1 of "KeInitialize", which is the 10th entry; the fixed scan must
     // anchor at slot 0 and report all 11 slots (440 bytes), not 2 (80 bytes).
-    static const char* Rot1Names[11] = {
-        "KeQueryActiveProcessors",
-        "KeSetSystemAffinityThreadEx",
-        "KeRevertToUserAffinityThreadEx",
-        "KeGetCurrentProcessorNumberEx",
-        "KeStallExecutionProcessor",
-        "MmMapIoSpace",
-        "MmUnmapIoSpace",
-        "KeQueryActiveProcessorCountEx",
-        "HalSendNMI",
-        "KeInitializeAffinityEx",          // the needle slot
-        "KeAddProcessorAffinityEx",
-    };
     for (uint32_t i = 0; i < 11; ++i)
-        PutRot1Name(f, 0xA00 + i * 40, Rot1Names[i]);
+        PutRot1Name(f, 0xA00 + i * 40, kRot1Names[i]);
 
     return f;
 }
@@ -1036,81 +1039,72 @@ static void TestMapImageEndToEnd()
 
 static void TestMapImageValidation()
 {
-    uint64_t base = 0, entry = 0;
-    bool independent = false;
+    auto Rejects = [](const std::vector<uint8_t>& image) {
+        uint64_t base = 0, entry = 0;
+        bool independent = false;
+        return !mapload::mapper::MapImage(image, &base, &entry, true, nullptr, nullptr,
+                                          false, false, &independent, nullptr, nullptr);
+    };
 
     std::vector<uint8_t> tiny(0x10, 0);
-    CHECK(!mapload::mapper::MapImage(tiny, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(tiny));
 
     auto badMZ = BuildMapImagePe();
     badMZ[0] = 0;
-    CHECK(!mapload::mapper::MapImage(badMZ, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(badMZ));
 
     auto badPE = BuildMapImagePe();
     badPE[0x40] = 0;                                   // PE signature
-    CHECK(!mapload::mapper::MapImage(badPE, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(badPE));
 
     auto stripped = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(stripped.data() + 0x40)->FileHeader.Characteristics
         |= IMAGE_FILE_RELOCS_STRIPPED;
-    CHECK(!mapload::mapper::MapImage(stripped, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(stripped));
 
     auto badEntry = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(badEntry.data() + 0x40)
         ->OptionalHeader.AddressOfEntryPoint = 0x1800;  // .PAGE, not executable
-    CHECK(!mapload::mapper::MapImage(badEntry, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(badEntry));
 
     auto badSection = BuildMapImagePe();
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(badSection.data() + 0x40);
     IMAGE_FIRST_SECTION(nt)[0].PointerToRawData = 0xFF00;   // past the file
-    CHECK(!mapload::mapper::MapImage(badSection, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(badSection));
 
     auto badLfanew = BuildMapImagePe();
     reinterpret_cast<IMAGE_DOS_HEADER*>(badLfanew.data())->e_lfanew = 0x7FFFFFFF;
-    CHECK(!mapload::mapper::MapImage(badLfanew, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(badLfanew));
 
     auto pe32 = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(pe32.data() + 0x40)
         ->OptionalHeader.Magic = 0x10B;                    // PE32, not PE32+
-    CHECK(!mapload::mapper::MapImage(pe32, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(pe32));
 
     auto zeroImage = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(zeroImage.data() + 0x40)
         ->OptionalHeader.SizeOfImage = 0;
-    CHECK(!mapload::mapper::MapImage(zeroImage, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(zeroImage));
 
     auto hugeImage = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(hugeImage.data() + 0x40)
         ->OptionalHeader.SizeOfImage = 0x20000000;
-    CHECK(!mapload::mapper::MapImage(hugeImage, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(hugeImage));
 
     auto noSections = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(noSections.data() + 0x40)
         ->FileHeader.NumberOfSections = 0;
-    CHECK(!mapload::mapper::MapImage(noSections, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(noSections));
 
     auto tooManySections = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(tooManySections.data() + 0x40)
         ->FileHeader.NumberOfSections = 97;
-    CHECK(!mapload::mapper::MapImage(tooManySections, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(tooManySections));
 
     auto badHeaders = BuildMapImagePe();
     reinterpret_cast<IMAGE_NT_HEADERS64*>(badHeaders.data() + 0x40)
         ->OptionalHeader.SizeOfHeaders = 0x100;             // does not cover NT headers
-    CHECK(!mapload::mapper::MapImage(badHeaders, &base, &entry, true, nullptr, nullptr,
-                                     false, false, &independent, nullptr, nullptr));
+    CHECK(Rejects(badHeaders));
 }
 
 static std::string TestExeDir()
@@ -1123,19 +1117,12 @@ static std::string TestExeDir()
 
 static void TestLoadConfigDefaultSearchOrder()
 {
-    char tmp[MAX_PATH] = {};
-    GetTempPathA(MAX_PATH, tmp);
-    const std::string ws = std::string(tmp) + "kf_ut_ws";
+    const std::string ws = TempTestPath("kf_ut_ws");
     CreateDirectoryA(ws.c_str(), nullptr);
     const std::string wsFile = ws + "\\mapload.json";
 
-    auto writeFile = [](const std::string& path, const char* text) {
-        std::ofstream out(path.c_str(), std::ios::out | std::ios::trunc);
-        out << text;
-    };
-
     // 1. workspace mapload.json wins
-    writeFile(wsFile, "{\"keep_provider\": true}");
+    WriteTestText(wsFile, "{\"keep_provider\": true}");
     strcpy_s(mapload::g_TestWorkspaceRoot, ws.c_str());
     mapload::Config c1{};
     CHECK(mapload::LoadConfig("", c1));
@@ -1144,7 +1131,7 @@ static void TestLoadConfigDefaultSearchOrder()
     CHECK(c1.keepProvider);
 
     // 2. a malformed workspace file is a hard failure (no exe-dir fallback)
-    writeFile(wsFile, "{");
+    WriteTestText(wsFile, "{");
     mapload::Config c2{};
     CHECK(!mapload::LoadConfig("", c2));
     CHECK(!c2.loaded);
@@ -1161,7 +1148,7 @@ static void TestLoadConfigDefaultSearchOrder()
     const bool preexisting = GetFileAttributesA(exeFile.c_str()) != INVALID_FILE_ATTRIBUTES;
     if (!preexisting)
     {
-        writeFile(exeFile, "{\"keep_provider\": true}");
+        WriteTestText(exeFile, "{\"keep_provider\": true}");
         mapload::Config c4{};
         CHECK(mapload::LoadConfig("", c4));
         CHECK(c4.loaded);
@@ -1175,7 +1162,7 @@ static void TestLoadConfigDefaultSearchOrder()
 }
 
 // ===========================================================================
-// 4. controller/pure.h — extracted bootstrap helpers
+// 4. controller/pure.h - extracted bootstrap helpers
 // ===========================================================================
 
 static void TestIsAbsolutePathAndJoin()
@@ -1363,7 +1350,7 @@ static void TestWorkspaceRootWalk()
 }
 
 // ===========================================================================
-// 5. controller/pure.h — ROT1 table head, page protection, section zeroing,
+// 5. controller/pure.h - ROT1 table head, page protection, section zeroing,
 //    image/config-page teardown
 // ===========================================================================
 
@@ -1372,21 +1359,8 @@ static void TestFindRot1Table()
     // The needle is ROT1("KeInitialize") and sits in the 10th slot; the scan
     // must anchor at the table head and report all 11 slots.
     std::vector<uint8_t> buf(0x400, 0);
-    static const char* Names[11] = {
-        "KeQueryActiveProcessors",
-        "KeSetSystemAffinityThreadEx",
-        "KeRevertToUserAffinityThreadEx",
-        "KeGetCurrentProcessorNumberEx",
-        "KeStallExecutionProcessor",
-        "MmMapIoSpace",
-        "MmUnmapIoSpace",
-        "KeQueryActiveProcessorCountEx",
-        "HalSendNMI",
-        "KeInitializeAffinityEx",
-        "KeAddProcessorAffinityEx",
-    };
     for (uint32_t i = 0; i < 11; ++i)
-        PutRot1Name(buf, 0x100 + i * 40, Names[i]);
+        PutRot1Name(buf, 0x100 + i * 40, kRot1Names[i]);
 
     uint64_t rva = 0xDEAD;
     uint32_t size = 0xDEAD;
@@ -1710,7 +1684,5 @@ static void RunMaploadUnitTests()
 int main()
 {
     RunMaploadUnitTests();
-    std::printf("\n==== kf_mapload_tests: %u passed, %u failed ====\n",
-                g_Pass, g_Fail);
-    return g_Fail ? 1 : 0;
+    return Summary("kf_mapload_tests");
 }

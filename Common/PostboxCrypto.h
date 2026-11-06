@@ -6,8 +6,8 @@
 // no exceptions, no RTTI. Byte strings are serialized explicitly little-endian,
 // so nothing here depends on the host byte order or on unaligned loads.
 //
-// This file is wired into Postbox.cpp / PostboxClient.cpp / mapload (Version 3,
-// PBX1 section handoff, static stage); the channel is authenticated. See
+// This file is wired into Postbox.cpp / PostboxClient.cpp / mapload through the
+// PBX1 section handoff; the channel is authenticated. See
 // out/research/CRYPTO-PRIMITIVES.md for the call order and caveats.
 //
 // Construction (AC-25 4.7):
@@ -19,10 +19,11 @@
 //   header nonce = LE32((uint32_t)SessionId ^ 0x80000000) || LE64(Nonce64)
 //
 //   header ciphertext = ChaCha20(chachaKey, header nonce, counter 0)
-//                       over the 20 bytes at mailbox offset 0x0C
-//                       (Op, Pid, Size, Address)
+//                       over the 0x38 bytes at mailbox offset 0x00
+//                       (Seq, Ack, Status, Op, Pid, Size, Address, Nonce,
+//                        SessionId, BufferVa)
 //   body ciphertext   = ChaCha20(chachaKey, body nonce, counter 0)
-//                       over the body at offset 0x40
+//                       over the caller-owned body at PostboxHeader.BufferVa
 //
 //   tag[16] = LE64(SipHash-2-4(sipKey0, canonical)) ||
 //             LE64(SipHash-2-4(sipKey1, canonical))
@@ -35,7 +36,7 @@
 //
 // One integration wrinkle: Op/Size are inside the sealed header, so a verifier
 // needs them to decide whether and how much body to MAC. It may decrypt the
-// 20-byte header into a scratch copy solely to select coverage and length,
+// 0x38-byte header into a scratch copy solely to select coverage and length,
 // bounds-check the result, verify the tag over the original ciphertext, and
 // only then trust the decrypted fields. See CRYPTO-PRIMITIVES.md.
 //
@@ -48,8 +49,8 @@
 //   u32 Seq
 //   u64 Nonce64
 //   u32 BodyLen         0 unless Op == pb_write
-//   u32 HeaderLen       20
-//   u8  Header[20]      sealed bytes at mailbox 0x0C..0x1F
+//   u32 HeaderLen       0x38
+//   u8  Header[0x38]    sealed bytes at mailbox 0x00..0x37
 //   u8  Body[BodyLen]   sealed bytes (only when BodyLen != 0)
 //
 // Canonical response input:
@@ -62,8 +63,8 @@
 //   u32 Ack
 //   i32 Status
 //   u64 Nonce64
-//   u32 BodyLen         0 unless the request Op == pb_read
-//   u8  Body[BodyLen]   sealed read result (only when BodyLen != 0)
+//   u32 BodyLen         0 unless the request Op is pb_read or pb_nmi
+//   u8  Body[BodyLen]   sealed response body (only when BodyLen != 0)
 //
 // The two SipHash passes use independent 128-bit keys from the KDF and the
 // same canonical byte string. There is no extra SipHash domain byte: direction
@@ -73,7 +74,7 @@
 //
 // Caveats are in CRYPTO-PRIMITIVES.md. In particular: this does not stop a
 // kernel AC or an in-process AC DLL, and Nonce64 must never repeat under one
-// key. The channel is authenticated in the current driver (Version 3, PBX1 section).
+// key. The channel is authenticated in the current driver (PBX1 section).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -95,7 +96,7 @@ constexpr uint32_t kMacOffset = 0x38;
 constexpr uint32_t kMacBytes = 16;
 constexpr uint32_t kSessionIdOffset = 0x28;
 constexpr uint32_t kBufferVaOffset = 0x30;
-constexpr uint32_t kBodyOffset = 0x48;           // body is caller-owned; no inline body
+constexpr uint32_t kBodyOffset = 0x48;           // end of control block; body is caller-owned
 constexpr uint32_t kMaxBodyBytes = PostboxDataMax;                 // 0x3FC0
 constexpr uint32_t kMaxBodyBlocks = (kMaxBodyBytes + 63u) / 64u;   // 255
 
@@ -617,7 +618,7 @@ inline void MacRequestInit(Mac128State* s, const PostboxKeys& keys,
     Mac128UpdateU32LE(s, kHeaderCipherBytes);
 }
 
-// Adds the 20 sealed header bytes from the mailbox header at 0x0C..0x1F.
+// Adds the 0x38 sealed header bytes at mailbox 0x00..0x37.
 inline void MacRequestHeader(Mac128State* s, const uint8_t header[kHeaderBytes])
 {
     Mac128Update(s, header + kHeaderCipherOffset, kHeaderCipherBytes);
@@ -656,13 +657,13 @@ inline void MacResponseBody(Mac128State* s, const void* body, uint32_t bodyLen)
     Mac128Update(s, body, bodyLen);
 }
 
-// One-shot request tag. header is the whole 0x40 mailbox header; the 20 bytes
-// at 0x0C must already be sealed (encrypt-then-MAC). body is sealed ciphertext.
+// One-shot request tag. header is the whole 0x48 control block; the 0x38 bytes
+// at 0x00 must already be sealed (encrypt-then-MAC). body is sealed ciphertext.
 // Body is covered only for Op == pb_write, per AC-25 4.7.
 //
-// plainOp MUST be the plaintext Op, not the byte at header+0x0C after sealing:
-// that byte is ciphertext. The client knows it; a verifier that has only the
-// sealed header decrypts the 20-byte header into a scratch to learn Op/Size,
+// plainOp MUST be the plaintext Op, not the bytes at header+0x0C after sealing:
+// those bytes are ciphertext. The client knows it; a verifier that has only the
+// sealed header decrypts the 0x38-byte header into a scratch to learn Op/Size,
 // uses those values only to select the MAC coverage, and does not act on them
 // until the tag verifies. See CRYPTO-PRIMITIVES.md.
 inline void MacRequestTag(uint8_t tag[16], const PostboxKeys& keys,
@@ -786,7 +787,7 @@ inline uint32_t HeaderPid(const uint8_t* h) { return Load32LE(h + 0x10); }
 inline uint32_t HeaderSize(const uint8_t* h) { return Load32LE(h + 0x14); }
 inline uint64_t HeaderAddress(const uint8_t* h) { return Load64LE(h + 0x18); }
 inline uint64_t HeaderNonce64(const uint8_t* h) { return Load64LE(h + 0x20); }
-inline uint64_t HeaderSessionId(const uint8_t* h) { return Load64LE(h + 0x38); }
+inline uint64_t HeaderSessionId(const uint8_t* h) { return Load64LE(h + kSessionIdOffset); }
 
 inline uint8_t* HeaderMac(uint8_t* h) { return h + kMacOffset; }
 inline const uint8_t* HeaderMac(const uint8_t* h) { return h + kMacOffset; }
@@ -795,7 +796,7 @@ inline void HeaderSetSeq(uint8_t* h, uint32_t v) { Store32LE(h + 0x00, v); }
 inline void HeaderSetAck(uint8_t* h, uint32_t v) { Store32LE(h + 0x04, v); }
 inline void HeaderSetStatus(uint8_t* h, int32_t v) { Store32LE(h + 0x08, static_cast<uint32_t>(v)); }
 inline void HeaderSetNonce64(uint8_t* h, uint64_t v) { Store64LE(h + 0x20, v); }
-inline void HeaderSetSessionId(uint8_t* h, uint64_t v) { Store64LE(h + 0x38, v); }
+inline void HeaderSetSessionId(uint8_t* h, uint64_t v) { Store64LE(h + kSessionIdOffset, v); }
 inline void HeaderSetMac(uint8_t* h, const uint8_t tag[16])
 {
     for (uint32_t i = 0; i < 16; ++i)

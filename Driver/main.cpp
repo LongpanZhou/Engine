@@ -110,8 +110,8 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     }
 #endif
 
-    // The POSTBOX_CHANNEL build is manual-map only: the second entry argument is a
-    // PostboxConfig instead of a provider image name.
+    // Postbox builds are manual-map only: the second entry argument is a
+    // PostboxConfig or PostboxJobConfig instead of a provider image name.
 #if defined(POSTBOX_CHANNEL) || defined(POSTBOX_JOB_ONLY)
     const bool PostboxMode = ManualMapped && RegistryPath != nullptr;
 #else
@@ -161,8 +161,9 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 #endif
 
 #ifndef MANUAL_MAP_ONLY
-    // Step 0: clean the traces of earlier cycles (PiDDB / MmUnloadedDrivers / CI hash bucket / WdFilter
-    // list) before the hook, so Hook() works against pristine state. Skip entirely for a manual map.
+    // Step 0: clean traces from earlier loads (PiDDB / MmUnloadedDrivers / CI hash bucket / WdFilter
+    // list) before this image unlinks itself, so each cleaner sees the loader entry. Skip entirely
+    // for a manual map.
     print(INFO("DriverEntry: step 0 CleanDriverTraces()"));
     if (!ManualMapped) CleanDriverTraces(DriverObject);
 
@@ -233,7 +234,7 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 #endif
 
     // The persistent Postbox channel starts at step 6, after the image and the
-    // loader state are fully set up. The legacy shared-memory channel is gone.
+    // loader state are fully set up.
 
     // The dedicated mapping table (compile-time switch in Mem.cpp). If linking fails at runtime the
     // table stays unlinked and mappings search the page tables as usual
@@ -307,9 +308,9 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     }
 #endif
 
-    // Step 6: arm the Postbox timer only after the image, the trace cleanup and the PEB
-    // header work are done. This removes the window where a work item could run against a
-    // half-initialized image (and, with MAPPED_SAFE=OFF, before LinkMapTable).
+    // Step 6: arm the Postbox timer only after the image, trace cleanup, and PE-header
+    // handling are complete. This removes the window where a work item could run
+    // against a half-initialized image.
 #ifdef POSTBOX_CHANNEL
     print(INFO("DriverEntry: step 6 PostboxStart()"));
     if (!PostboxMode || !PostboxStart((const PostboxConfig*) RegistryPath))
