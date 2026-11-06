@@ -147,9 +147,7 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 #ifdef POSTBOX_JOB_ONLY
         const bool Protected = JobMode &&
             ProtectImageSectionsLayout(
-                &reinterpret_cast<const PostboxJobConfig*>(RegistryPath)->Layout,
-                false /* F1: loader pre-protected; no global IPI */,
-                true  /* F1: verify-only, do not rewrite PTEs */);
+                &reinterpret_cast<const PostboxJobConfig*>(RegistryPath)->Layout);
 #else
         const bool Protected = JobMode
             ? ProtectImageSectionsLayout(
