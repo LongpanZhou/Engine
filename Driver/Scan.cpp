@@ -54,9 +54,6 @@ template<size_t N>
 struct Pattern
 {
     std::array<char, N> Bytes;
-    // Explicit wildcard mask: 1 = '?', 0 = literal byte. Keeping this separate
-    // from Bytes means a literal 0x3F can never be mistaken for a wildcard.
-    std::array<uint8_t, N> Wildcards;
     size_t Length;
     bool Valid;
 
@@ -74,13 +71,13 @@ constexpr bool PatternIsValid(const Pattern<N> &P) { return P.Valid; }
 template<size_t N>
 constexpr Pattern<N> EncodeBytes(const Pattern<N> &In)
 {
-    return {XorSeed(In.Bytes), In.Wildcards, In.Length, In.Valid};
+    return {XorSeed(In.Bytes), In.Length, In.Valid};
 }
 
 template<size_t N>
 constexpr Pattern<N> Decode(const Pattern<N> &In)
 {
-    return {XorSeed(In.Bytes), In.Wildcards, In.Length, In.Valid};
+    return {XorSeed(In.Bytes), In.Length, In.Valid};
 }
 
 // Hex to bytes
@@ -97,7 +94,6 @@ template<size_t N>
 constexpr Pattern<N> PatternToBytes(const char (&Signature)[N])
 {
     std::array<char, N> Bytes{};
-    std::array<uint8_t, N> Wildcards{};
     size_t i = 0;
     size_t len = 0;
     bool valid = true;
@@ -108,7 +104,6 @@ constexpr Pattern<N> PatternToBytes(const char (&Signature)[N])
         if (Signature[i] == '?')
         {
             Bytes[len] = '?';
-            Wildcards[len] = 1;
             ++len;
             i += 2;
             continue;
@@ -121,23 +116,21 @@ constexpr Pattern<N> PatternToBytes(const char (&Signature)[N])
         if (hi == 0xFF || lo == 0xFF) valid = false;
 
         Bytes[len] = static_cast<char>(hi << 4 | lo);
-        Wildcards[len] = 0;
         ++len;
         i += 2;
     }
 
     Bytes[len] = '\0';
-    return {Bytes, Wildcards, len, valid};
+    return {Bytes, len, valid};
 }
 
-// True if the signature matches at Current. Wildcards are explicit mask bits;
-// a literal 0x3F byte is compared normally.
-static bool Matches(const char *Current, const char *Signature,
-                    const uint8_t *Wildcards, size_t size)
+// True if the signature matches at Current. The '?' byte is the wildcard
+// sentinel; a literal 0x3F byte cannot be expressed in a signature.
+static bool Matches(const char *Current, const char *Signature, size_t size)
 {
     for (size_t i = 0; i < size; ++i)
     {
-        if ((Wildcards && Wildcards[i]) || (!Wildcards && Signature[i] == '?'))
+        if (Signature[i] == '?')
             continue;
         if (Signature[i] != Current[i]) return false;
     }
@@ -147,7 +140,7 @@ static bool Matches(const char *Current, const char *Signature,
 // Signature scan over a range. This is intentionally quiet: ScanModuleImage tries .text and then
 // .PAGE and logs one result after all section attempts are done
 address SignatureScan(const void *StartAddress, const void *EndAddress, const char *Signature,
-                      size_t Size, const uint8_t *Wildcards = nullptr)
+                      size_t Size)
 {
     size_t size = Size;
 
@@ -164,15 +157,14 @@ address SignatureScan(const void *StartAddress, const void *EndAddress, const ch
     // unchanged. An all-wildcard signature (First == size) keeps matching at the first position,
     // exactly as before
     size_t First = 0;
-    while (First < size &&
-           ((Wildcards && Wildcards[First]) || (!Wildcards && Signature[First] == '?')))
+    while (First < size && Signature[First] == '?')
         ++First;
 
     for (const char *Current = (char *) StartAddress; Current <= (char *) ((size_t) EndAddress - size); ++Current)
     {
         // In range by construction: First < size, and the loop bound holds Current + size <= EndAddress
         if (First < size && Current[First] != Signature[First]) continue;
-        if (Matches(Current, Signature, Wildcards, size))
+        if (Matches(Current, Signature, size))
             return Current;
     }
 
@@ -181,9 +173,8 @@ address SignatureScan(const void *StartAddress, const void *EndAddress, const ch
 
 // Pattern scan over one image section
 address SectionScan(address BaseAddress, const char *SectionName, const char *Signature,
-                    size_t Size, const uint8_t *Wildcards = nullptr)
+                    size_t Size)
 {
-    (void) Wildcards;   // signature wildcard table is applied by the caller
     // Get section
     auto dosHeader = (_IMAGE_DOS_HEADER *) BaseAddress;
     auto ntHeader = (_IMAGE_NT_HEADERS64 *) (BaseAddress + dosHeader->e_lfanew);

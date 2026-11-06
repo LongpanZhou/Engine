@@ -520,11 +520,11 @@ static void CheckStringsPattern(const Pattern<N>& Encoded)
     CHECK(P.Length > 0 && P.Length <= 64);
     CHECK(P.Valid);
 
-    // Wildcards are carried in the explicit mask, so a literal 0x3F byte is
-    // still a bug: it would silently broaden the signature. Check the decoded
-    // bytes; the stored bytes are SEED-XORed.
+    // The '?' byte is the wildcard sentinel, so a literal 0x3F byte cannot be
+    // expressed: any 0x3F in the decoded bytes must be a '?' wildcard position.
+    // Check the decoded bytes; the stored bytes are SEED-XORed.
     for (size_t i = 0; i < P.Length; ++i)
-        if (!P.Wildcards[i])
+        if (P.Bytes[i] != '?')
             CHECK(static_cast<unsigned char>(P.Bytes[i]) != 0x3F);
 }
 

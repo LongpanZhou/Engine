@@ -13,10 +13,7 @@ address ResolveRipRelative(const void *Instruction, uint32_t OffsetOffset, uint3
 
 // Pattern scan over one module image: .text first, then .PAGE. The section
 // scans are quiet; exactly one result is reported after all attempts finish.
-// Wildcards is accepted for callers that pass a mask; SectionScan currently
-// applies the '?' convention.
-static address ScanModuleImageSections(address Base, const char *Sig, size_t Size,
-                                       const uint8_t *Wildcards)
+static address ScanModuleImageSections(address Base, const char *Sig, size_t Size)
 {
     if (!Base)
     {
@@ -26,9 +23,9 @@ static address ScanModuleImageSections(address Base, const char *Sig, size_t Siz
 
     // scan the normal code section first. .PAGE is the paged/rare
     // fallback; putting it first can match a stale paged copy before .text.
-    address Match = SectionScan(Base, Decode(TextSectionName).data(), Sig, Size, Wildcards);
+    address Match = SectionScan(Base, Decode(TextSectionName).data(), Sig, Size);
     if (!Match)
-        Match = SectionScan(Base, Decode(PageSectionName).data(), Sig, Size, Wildcards);
+        Match = SectionScan(Base, Decode(PageSectionName).data(), Sig, Size);
 
     if (Match)
         print(INFO("Signature: %p"), Match);
@@ -40,7 +37,7 @@ static address ScanModuleImageSections(address Base, const char *Sig, size_t Siz
 
 address ScanModuleImage(address Base, const char *Sig, size_t Size)
 {
-    return ScanModuleImageSections(Base, Sig, Size, nullptr);
+    return ScanModuleImageSections(Base, Sig, Size);
 }
 
 // Overload for the length-carrying signatures built by PatternToBytes. Embedded NUL bytes in the
@@ -56,5 +53,5 @@ address ScanModuleImage(address Base, const Pattern<N> &Sig)
         print(ERROR("ScanModuleImage: invalid signature"));
         return nullptr;
     }
-    return ScanModuleImageSections(Base, Sig.data(), Sig.Length, Sig.Wildcards.data());
+    return ScanModuleImageSections(Base, Sig.data(), Sig.Length);
 }

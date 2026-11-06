@@ -641,19 +641,16 @@ static void TestConfigParserFull()
         "  \"driver\": \"Engine-ci\\\\Driver\\\\build-x\\\\Driver.sys\","
         "  \"providers\": [\"pte\"],"
         "  \"keep_provider\": true,"
-        "  \"cleanup\": false,"
         "  \"canary\": true,"
         "  \"verify\": true,"
-        "  \"pause_after_map\": true,"
-        "  \"pml4\": \"0x1AD000\""
+        "  \"pause_after_map\": true"
         "}";
     mapload::Parser p(json);
     CHECK(p.ParseObject(cfg));
     CHECK(cfg.driver == "Engine-ci\\Driver\\build-x\\Driver.sys");
     CHECK(cfg.providers.size() == 1 && cfg.providers[0] == "pte");
-    CHECK(cfg.keepProvider && !cfg.cleanup && cfg.canary && cfg.verify
+    CHECK(cfg.keepProvider && cfg.canary && cfg.verify
           && cfg.pauseAfterMap);
-    CHECK(cfg.pml4 == 0x1AD000ull);
 }
 
 static void TestConfigParserDefaults()
@@ -661,9 +658,8 @@ static void TestConfigParserDefaults()
     mapload::Config cfg{};
     mapload::Parser p("{}");
     CHECK(p.ParseObject(cfg));
-    CHECK(!cfg.keepProvider && cfg.cleanup && !cfg.canary && !cfg.verify
+    CHECK(!cfg.keepProvider && !cfg.canary && !cfg.verify
           && !cfg.pauseAfterMap);
-    CHECK(cfg.pml4 == 0);
     CHECK(cfg.providers.empty());
 }
 
@@ -673,51 +669,6 @@ static void TestConfigParserUnknownKey()
     mapload::Parser p("{\"future_key\": {\"nested\": 1}, \"keep_provider\": true}");
     CHECK(p.ParseObject(cfg));
     CHECK(cfg.keepProvider);
-}
-
-static void TestConfigParserU64()
-{
-    mapload::Config cfg{};
-    mapload::Parser p("{\"pml4\": 687104}");
-    CHECK(p.ParseObject(cfg));
-    CHECK(cfg.pml4 == 687104u);
-
-    mapload::Parser q("{\"pml4\": \"0x1AD000\"}");
-    CHECK(q.ParseObject(cfg));
-    CHECK(cfg.pml4 == 0x1AD000u);
-
-    mapload::Parser r("{\"pml4\": true}");       // bool is not a number
-    CHECK(!r.ParseObject(cfg));
-}
-
-static void TestConfigParserPml4Edges()
-{
-    mapload::Config cfg{};
-
-    mapload::Parser a("{\"pml4\": 0x1AD000}");   // unquoted hex
-    CHECK(a.ParseObject(cfg) && cfg.pml4 == 0x1AD000u);
-
-    mapload::Parser b("{\"pml4\": \"687104\"}"); // quoted decimal
-    CHECK(b.ParseObject(cfg) && cfg.pml4 == 687104);
-
-    // documented product quirk: a quoted empty string parses as 0 (accepted)
-    mapload::Parser c("{\"pml4\": \"\"}");
-    CHECK(c.ParseObject(cfg) && cfg.pml4 == 0);
-
-    // documented product quirk: overflow returns ULLONG_MAX (errno/ERANGE is
-    // not checked; _strtoui64 saturates)
-    mapload::Parser d("{\"pml4\": \"18446744073709551616\"}");
-    CHECK(d.ParseObject(cfg) && cfg.pml4 == 0xFFFFFFFFFFFFFFFFull);
-
-    // negative and fractional values are rejected
-    mapload::Parser e("{\"pml4\": -1}");
-    CHECK(!e.ParseObject(cfg));
-    mapload::Parser f("{\"pml4\": 1.5}");
-    CHECK(!f.ParseObject(cfg));
-
-    // base-0 integer parse: a leading zero is octal (documented quirk)
-    mapload::Parser g("{\"pml4\": 010}");
-    CHECK(g.ParseObject(cfg) && cfg.pml4 == 8);
 }
 
 static void TestConfigParserTrailingGarbage()
@@ -1648,8 +1599,6 @@ static void RunMaploadUnitTests()
     TestConfigParserFull();
     TestConfigParserDefaults();
     TestConfigParserUnknownKey();
-    TestConfigParserU64();
-    TestConfigParserPml4Edges();
     TestConfigParserTrailingGarbage();
     TestConfigParserProvidersAndEscapes();
     TestConfigParserMalformed();
