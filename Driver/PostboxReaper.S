@@ -64,17 +64,7 @@ PostboxWorkEntry:
     call PostboxDrainThreadApcs
     movl $0, PostboxInFlight(%rip)
     addq $0x28, %rsp
-    movq PostboxStatePtr(%rip), %rax
-    testq %rax, %rax
-    jz 3f
-    cmpq $0, 0x1028(%rax)
-    jne 3f
-    cmpl $0, PostboxTeardownPending(%rip)
-    je 3f
-    movq PostboxStatePtr(%rip), %rcx
-    testq %rcx, %rcx
-    jz 3f
-    jmp PostboxReaperEntry
+    jmp PostboxWorkTail
 
 PostboxWorkEpilogue:
     movl $0, g_PostboxShadowActive(%rip)
@@ -85,19 +75,7 @@ PostboxWorkEpilogue:
     call PostboxDrainThreadApcs
     addq $8, %rsp
     movl $0, PostboxInFlight(%rip)
-    movq PostboxStatePtr(%rip), %rax
-    testq %rax, %rax
-    jz 3f
-    cmpq $0, 0x1028(%rax)
-    jne 3f
-    cmpl $0, PostboxTeardownPending(%rip)
-    je 3f
-    movq PostboxStatePtr(%rip), %rcx
-    testq %rcx, %rcx
-    jz 3f
-    jmp PostboxReaperEntry
-3:
-    ret
+    jmp PostboxWorkTail
 #else
     subq $0x28, %rsp
     call PostboxWorkRoutine
@@ -105,6 +83,10 @@ PostboxWorkEpilogue:
     call PostboxDrainThreadApcs
     movl $0, PostboxInFlight(%rip)
     addq $0x28, %rsp
+#endif
+# Shared terminal path: PostboxInFlight is clear and the caller's stack is
+# restored. Tail-jump into the reaper when the state page is still resident.
+PostboxWorkTail:
     movq PostboxStatePtr(%rip), %rax
     testq %rax, %rax
     jz 3f
@@ -118,7 +100,6 @@ PostboxWorkEpilogue:
     jmp PostboxReaperEntry
 3:
     ret
-#endif
 
     .text
     # Exact-entry start path. KiUmsRestoreUch with Count=32 leaves IF=0 and

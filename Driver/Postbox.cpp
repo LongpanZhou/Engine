@@ -1571,6 +1571,28 @@ struct PostboxRuntimeFunction
 };
 static_assert(sizeof(PostboxRuntimeFunction) == 12, "RUNTIME_FUNCTION layout changed");
 
+// Return the nt exception-directory array and its entry count. Null when the
+// image headers or the directory bounds are invalid.
+static const PostboxRuntimeFunction* PostboxNtRuntimeFunctions(
+    address Nt, uint64_t NtSize, uint32_t* Count)
+{
+    if (Count) *Count = 0;
+    if (!Nt || !NtSize) return nullptr;
+    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
+    if (Dos->e_magic != 0x5A4D) return nullptr;
+    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
+    if (Nth->Signature != 0x00004550) return nullptr;
+    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
+    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
+        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
+        return nullptr;
+    const auto* Entries = (const PostboxRuntimeFunction*)
+        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
+    if (Count) *Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    return Entries;
+}
+
 static bool PostboxNtFunctionEntry(address Nt, uint64_t NtSize, uint64_t Address)
 {
 #ifdef POSTBOX_ALLOW_MID_FUNCTION_GADGETS
@@ -1578,18 +1600,10 @@ static bool PostboxNtFunctionEntry(address Nt, uint64_t NtSize, uint64_t Address
     return true;
 #else
     if (!Nt || !NtSize || Address < Nt || Address >= Nt + NtSize) return false;
-    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
-    if (Dos->e_magic != 0x5A4D) return false;
-    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
-    if (Nth->Signature != 0x00004550) return false;
-    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
-    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
-        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
-        return false;
-    const auto* Entries = (const PostboxRuntimeFunction*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
-    const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    uint32_t Count = 0;
+    const PostboxRuntimeFunction* const Entries =
+        PostboxNtRuntimeFunctions(Nt, NtSize, &Count);
+    if (!Entries) return false;
     const uint32_t Want = (uint32_t) (Address - (uint64_t) (uintptr_t) Nt);
     uint32_t Lo = 0, Hi = Count;
     while (Lo < Hi)
@@ -1678,18 +1692,10 @@ static uint64_t PostboxNmiFindDpcQueueFunction(address Nt, uint64_t NtSize,
 static bool PostboxNtExactEntry(address Nt, uint64_t NtSize, uint64_t Address)
 {
     if (!Nt || !NtSize || Address < Nt || Address >= Nt + NtSize) return false;
-    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
-    if (Dos->e_magic != 0x5A4D) return false;
-    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
-    if (Nth->Signature != 0x00004550) return false;
-    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
-    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
-        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
-        return false;
-    const auto* Entries = (const PostboxRuntimeFunction*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
-    const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    uint32_t Count = 0;
+    const PostboxRuntimeFunction* const Entries =
+        PostboxNtRuntimeFunctions(Nt, NtSize, &Count);
+    if (!Entries) return false;
     const uint32_t Want = (uint32_t) (Address - (uint64_t) (uintptr_t) Nt);
     uint32_t Lo = 0, Hi = Count;
     while (Lo < Hi)
@@ -1742,19 +1748,10 @@ static uint64_t PostboxNmiFindUmsRestore(address Nt, uint64_t NtSize)
 // A one-byte function has no prologue/unwind state to disturb that frame.
 static uint64_t PostboxNmiFindRetThunk(address Nt, uint64_t NtSize)
 {
-    if (!Nt || !NtSize) return 0;
-    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
-    if (Dos->e_magic != 0x5A4D) return 0;
-    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
-    if (Nth->Signature != 0x00004550) return 0;
-    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
-    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
-        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
-        return 0;
-    const auto* Entries = (const PostboxRuntimeFunction*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
-    const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    uint32_t Count = 0;
+    const PostboxRuntimeFunction* const Entries =
+        PostboxNtRuntimeFunctions(Nt, NtSize, &Count);
+    if (!Entries) return 0;
     for (uint32_t i = 0; i < Count; ++i)
     {
         const uint32_t Begin = Entries[i].BeginAddress;
@@ -1773,19 +1770,10 @@ static uint64_t PostboxNmiFindRetThunk(address Nt, uint64_t NtSize)
 // ret thunk and PsTerminateSystemThread with 8-mod-16 alignment at each entry.
 static uint64_t PostboxNmiFindSkipThunk(address Nt, uint64_t NtSize)
 {
-    if (!Nt || !NtSize) return 0;
-    const auto* Dos = (const _IMAGE_DOS_HEADER*) (uintptr_t) Nt;
-    if (Dos->e_magic != 0x5A4D) return 0;
-    const auto* Nth = (const _IMAGE_NT_HEADERS64*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dos->e_lfanew, 8);
-    if (Nth->Signature != 0x00004550) return 0;
-    const auto& Dir = Nth->OptionalHeader.DataDirectory[3];   // EXCEPTION
-    if (!Dir.VirtualAddress || Dir.Size < sizeof(PostboxRuntimeFunction) ||
-        (uint64_t) Dir.VirtualAddress + Dir.Size > NtSize)
-        return 0;
-    const auto* Entries = (const PostboxRuntimeFunction*)
-        __builtin_assume_aligned((const uint8_t*) (uintptr_t) Nt + Dir.VirtualAddress, 4);
-    const uint32_t Count = Dir.Size / sizeof(PostboxRuntimeFunction);
+    uint32_t Count = 0;
+    const PostboxRuntimeFunction* const Entries =
+        PostboxNtRuntimeFunctions(Nt, NtSize, &Count);
+    if (!Entries) return 0;
     for (uint32_t i = 0; i < Count; ++i)
     {
         const uint32_t Begin = Entries[i].BeginAddress;
@@ -4108,6 +4096,18 @@ static void PostboxPollAttached(void* MailboxProcess)
     const uint8_t* ResponseBody = nullptr;
     uint32_t ResponseLen = 0;
 
+    // Stage already holds the body when Body is null (the read path).
+    auto SealResponse = [&](const void* Body, uint32_t Len)
+    {
+        if (Body) __builtin_memcpy(Stage, Body, Len);
+        {
+            PostboxKeyUse Use(KeyGuard);
+            pb::SealResponseBody(Stage, Len, Use.Keys, PostboxStatePtr->SessionId, Nonce);
+        }
+        ResponseBody = Stage;
+        ResponseLen = Len;
+    };
+
     if (Op == pb_read || Op == pb_write)
     {
         // The prototype is self-process only: the target is the mailbox owner. This keeps
@@ -4134,14 +4134,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             const bool Ok = PostboxCopySpoof(MailboxProcess, (address) Address,
                                         Stage, Size, false);
             if (Ok)
-            {
-                {
-                    PostboxKeyUse Use(KeyGuard);
-                    pb::SealResponseBody(Stage, Size, Use.Keys, PostboxStatePtr->SessionId, Nonce);
-                }
-                ResponseBody = Stage;
-                ResponseLen = Size;
-            }
+                SealResponse(nullptr, Size);
             else
             {
                 Status = (int32_t) 0xC0000005;      // STATUS_ACCESS_VIOLATION
@@ -4201,16 +4194,7 @@ static void PostboxPollAttached(void* MailboxProcess)
                 }
             }
             if (Status == 0)
-            {
-                __builtin_memcpy(Stage, &NmiCount, sizeof(NmiCount));
-                {
-                    PostboxKeyUse Use(KeyGuard);
-                    pb::SealResponseBody(Stage, sizeof(NmiCount), Use.Keys,
-                                         PostboxStatePtr->SessionId, Nonce);
-                }
-                ResponseBody = Stage;
-                ResponseLen = sizeof(NmiCount);
-            }
+                SealResponse(&NmiCount, sizeof(NmiCount));
         }
     }
 #endif
@@ -4234,15 +4218,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             }
             else
             {
-                __builtin_memcpy(Stage, &Result, sizeof(Result));
-                {
-                    PostboxKeyUse Use(KeyGuard);
-                    pb::SealResponseBody(Stage, sizeof(Result),
-                                         Use.Keys, PostboxStatePtr->SessionId,
-                                         Nonce);
-                }
-                ResponseBody = Stage;
-                ResponseLen = sizeof(Result);
+                SealResponse(&Result, sizeof(Result));
             }
         }
     }
@@ -4279,15 +4255,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             PostboxCtx(PostboxStatePtr)->Dpc.DeferredContext;
         St.DpcEntry = (uint64_t) (uintptr_t)
             PostboxCtx(PostboxStatePtr)->QueueWork.WorkerRoutine;
-        __builtin_memcpy(Stage, &St, sizeof(St));
-        {
-            PostboxKeyUse Use(KeyGuard);
-            pb::SealResponseBody(Stage, sizeof(St),
-                                 Use.Keys, PostboxStatePtr->SessionId,
-                                 Nonce);
-        }
-        ResponseBody = Stage;
-        ResponseLen = sizeof(St);
+        SealResponse(&St, sizeof(St));
     }
 #endif
 
@@ -4305,15 +4273,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         }
         else
         {
-            __builtin_memcpy(Stage, &Result, sizeof(Result));
-            {
-                PostboxKeyUse Use(KeyGuard);
-                pb::SealResponseBody(Stage, sizeof(Result),
-                                     Use.Keys, PostboxStatePtr->SessionId,
-                                     Nonce);
-            }
-            ResponseBody = Stage;
-            ResponseLen = sizeof(Result);
+            SealResponse(&Result, sizeof(Result));
         }
     }
 #endif
@@ -4324,16 +4284,20 @@ static void PostboxPollAttached(void* MailboxProcess)
     // path that currently sees the spoofed frame's transient state; skip it for them.
     PostboxHeader CurrentSealed{};
     PostboxHeader Current = CurrentSealed;
-    if (Op == pb_read || Op == pb_write)
-    {
-    if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &CurrentSealed,
-                          sizeof(CurrentSealed), false))
+    auto AbortRecheck = [&]()
     {
         PostboxWipe(&Current, sizeof(Current));
         PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
         PostboxWipe(&Plain, sizeof(Plain));
         PostboxWipe(&Sealed, sizeof(Sealed));
         PostboxWipe(Stage, BodyBytes);
+    };
+    if (Op == pb_read || Op == pb_write)
+    {
+    if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &CurrentSealed,
+                          sizeof(CurrentSealed), false))
+    {
+        AbortRecheck();
         return;
     }
     bool CurrentOpened;
@@ -4345,20 +4309,12 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
     if (!CurrentOpened)
     {
-        PostboxWipe(&Current, sizeof(Current));
-        PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
-        PostboxWipe(&Plain, sizeof(Plain));
-        PostboxWipe(&Sealed, sizeof(Sealed));
-        PostboxWipe(Stage, BodyBytes);
+        AbortRecheck();
         return;
     }
     if (Current.Seq != Seq || Current.Nonce != Nonce)
     {
-        PostboxWipe(&Current, sizeof(Current));
-        PostboxWipe(&CurrentSealed, sizeof(CurrentSealed));
-        PostboxWipe(&Plain, sizeof(Plain));
-        PostboxWipe(&Sealed, sizeof(Sealed));
-        PostboxWipe(Stage, BodyBytes);
+        AbortRecheck();
         return;
     }
     }
@@ -4864,8 +4820,31 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxStatePtr->NmiSanitize.RefreshDeadline = 0;
 #endif
 
-    print(INFO("Postbox: live, pid %u mailbox %p"),
+#ifdef POSTBOX_EVENT_START
+    print(INFO("Postbox: live, event thread 1000 ms, pid %u mailbox %p"),
           MailboxPid, (void*) (uintptr_t) PostboxStatePtr->MailboxVa);
+#else
+    print(INFO("Postbox: live, 4 ms timer, pid %u mailbox %p"),
+          MailboxPid, (void*) (uintptr_t) PostboxStatePtr->MailboxVa);
+#endif
+    return true;
+}
+
+// Wait up to 1 s for the detached work item to clear PostboxInFlight. False
+// means the worker is still in flight and the whole state must stay resident.
+static bool PostboxWaitForWorker()
+{
+    for (uint32_t i = 0; i < 1000 && __atomic_load_n(&PostboxInFlight, __ATOMIC_ACQUIRE); ++i)
+    {
+        _LARGE_INTEGER Interval{};
+        Interval.QuadPart = -10000;                 // 1 ms
+        PostboxDelayExecutionThread(0, 0, &Interval);
+    }
+    if (__atomic_load_n(&PostboxInFlight, __ATOMIC_ACQUIRE) != 0)
+    {
+        print(ERROR("Postbox: worker still in flight; leaving state resident"));
+        return false;
+    }
     return true;
 }
 
@@ -4891,15 +4870,8 @@ void PostboxStop()
 
     if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE))
     {
-        for (uint32_t i = 0; i < 1000 && __atomic_load_n(&PostboxInFlight, __ATOMIC_ACQUIRE); ++i)
+        if (!PostboxWaitForWorker())
         {
-            _LARGE_INTEGER Interval{};
-            Interval.QuadPart = -10000;
-            PostboxDelayExecutionThread(0, 0, &Interval);
-        }
-        if (__atomic_load_n(&PostboxInFlight, __ATOMIC_ACQUIRE) != 0)
-        {
-            print(ERROR("Postbox: worker still in flight; leaving state resident"));
             __atomic_store_n(&PostboxTeardown, 0, __ATOMIC_RELEASE);
             return;
         }
@@ -4921,19 +4893,11 @@ void PostboxStop()
     PostboxCancel();
 
     // The work item is not tracked by KeFlushQueuedDpcs; give it up to 1 s to finish.
-    for (uint32_t i = 0; i < 1000 && __atomic_load_n(&PostboxInFlight, __ATOMIC_ACQUIRE); ++i)
-    {
-        _LARGE_INTEGER Interval{};
-        Interval.QuadPart = -10000;                 // 1 ms
-        PostboxDelayExecutionThread(0, 0, &Interval);
-    }
-
     // A worker that passed the Running check just before PostboxCancel may have
     // re-armed the timer after the first cancel. If it is still in flight, leave
     // the whole state resident; its terminal path owns teardown.
-    if (__atomic_load_n(&PostboxInFlight, __ATOMIC_ACQUIRE) != 0)
+    if (!PostboxWaitForWorker())
     {
-        print(ERROR("Postbox: worker still in flight; leaving state resident"));
         __atomic_store_n(&PostboxTeardown, 0, __ATOMIC_RELEASE);
         return;
     }

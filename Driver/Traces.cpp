@@ -72,6 +72,18 @@ static uint64_t CachedWdFilterCount = 0;
 static uint64_t CachedWdFilterArray = 0;
 static uint64_t CachedWdFilterFree = 0;
 
+// Shared prologue for the Find* resolvers: true when Cache already holds a terminal value (Result is
+// the typed address, or null for Failed); false when the caller must run the scan.
+template<typename T>
+static bool LoadTraceCache(uint64_t* Cache, T* Result)
+{
+    uint64_t Cached = __atomic_load_n(Cache, __ATOMIC_SEQ_CST);
+    if (!Cached) return false;
+
+    *Result = Cached == Failed ? (T) nullptr : (T) Cached;
+    return true;
+}
+
 // Case-folded equality of two UNICODE_STRINGs (the names compared here are ASCII file names, so
 // folding the 6th bit is exact). Null buffers, odd lengths or mismatched lengths do not match
 static bool WideNameEquals(const _UNICODE_STRING* A, const _UNICODE_STRING* B)
@@ -168,8 +180,8 @@ static uint64_t CachedPiDDBLock = 0;
 // to the head, so the whole cache is reachable without ever touching the AVL tree
 static _LIST_ENTRY* FindPiDDBCacheList(address Nt)
 {
-    uint64_t Cached = __atomic_load_n(&CachedPiDDBCacheList, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (_LIST_ENTRY *) Cached;
+    _LIST_ENTRY* Cached = nullptr;
+    if (LoadTraceCache(&CachedPiDDBCacheList, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Nt, Decode(PiDDBCacheListSignature));
     if (!Match)
@@ -197,8 +209,8 @@ static _LIST_ENTRY* FindPiDDBCacheList(address Nt)
 // an arbitrary pool block. Count/depth/routine fields match the live 19041 table (142 entries, depth 9)
 static void* FindPiDDBCacheTable(address Nt)
 {
-    uint64_t Cached = __atomic_load_n(&CachedPiDDBCacheTable, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (void *) Cached;
+    void* Cached = nullptr;
+    if (LoadTraceCache(&CachedPiDDBCacheTable, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Nt, Decode(PiDDBCacheTableSignature));
     if (!Match)
@@ -243,8 +255,8 @@ static void* FindPiDDBCacheTable(address Nt)
 // lands on the global. The first two ERESOURCE fields are the system-resource list links
 static void* FindPiDDBLock(address Nt)
 {
-    uint64_t Cached = __atomic_load_n(&CachedPiDDBLock, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (void *) Cached;
+    void* Cached = nullptr;
+    if (LoadTraceCache(&CachedPiDDBLock, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Nt, Decode(PiDDBLockSignature));
     if (!Match)
@@ -747,8 +759,8 @@ struct _MM_UNLOADED_DRIVER
 // The array itself: the mov loads &MmUnloadedDrivers, one deref reads the array pointer out
 static _MM_UNLOADED_DRIVER* FindMmUnloadedDrivers(address Nt)
 {
-    uint64_t Cached = __atomic_load_n(&CachedMmUnloadedDrivers, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (_MM_UNLOADED_DRIVER *) Cached;
+    _MM_UNLOADED_DRIVER* Cached = nullptr;
+    if (LoadTraceCache(&CachedMmUnloadedDrivers, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Nt, Decode(MmUnloadedDriversSignature));
     if (!Match)
@@ -776,8 +788,8 @@ static _MM_UNLOADED_DRIVER* FindMmUnloadedDrivers(address Nt)
 // The used-slot count, behind the "cmp eax, 0x32"
 static uint32_t* FindMmLastUnloadedDriver(address Nt)
 {
-    uint64_t Cached = __atomic_load_n(&CachedMmLastUnloadedDriver, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (uint32_t *) Cached;
+    uint32_t* Cached = nullptr;
+    if (LoadTraceCache(&CachedMmLastUnloadedDriver, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Nt, Decode(MmLastUnloadedDriverSignature));
     if (!Match)
@@ -1084,8 +1096,8 @@ constexpr uint32_t HashBucketHeadCount = 2;
 // sites guarantee
 static address FindCiBase()
 {
-    uint64_t Cached = __atomic_load_n(&CachedCiBase, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (address) Cached;
+    address Cached = nullptr;
+    if (LoadTraceCache(&CachedCiBase, &Cached)) return Cached;
 
     auto Ci = Decode(CiDllName);
     address Base = EnumerateKProcess(Ci.data());
@@ -1120,8 +1132,8 @@ static ULONGLONG* FindBucketListByPattern(address CiBase, const Pattern<N> &Sig)
 // pattern (1903-21H1, our 19041 included) is tried first, the 22H2 pattern as fallback
 static ULONGLONG* FindKernelHashBucketList(address CiBase)
 {
-    uint64_t Cached = __atomic_load_n(&CachedHashBucketList, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (ULONGLONG *) Cached;
+    ULONGLONG* Cached = nullptr;
+    if (LoadTraceCache(&CachedHashBucketList, &Cached)) return Cached;
 
     if (!CiBase)
     {
@@ -1458,8 +1470,8 @@ typedef void (*MpFreeDriverInfoEx_t)(void* DriverInfo);
 // is deterministic for the rest of the boot like the ci.dll lookup above
 static address FindWdFilterBase()
 {
-    uint64_t Cached = __atomic_load_n(&CachedWdFilterBase, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (address) Cached;
+    address Cached = nullptr;
+    if (LoadTraceCache(&CachedWdFilterBase, &Cached)) return Cached;
 
     auto Name = Decode(WdFilterName);
     address Base = EnumerateKProcess(Name.data());
@@ -1471,8 +1483,8 @@ static address FindWdFilterBase()
 // The list head, from the rip-relative `lea` at the match; its target is head + 8
 static _LIST_ENTRY* FindWdFilterList(address Wd)
 {
-    uint64_t Cached = __atomic_load_n(&CachedWdFilterList, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (_LIST_ENTRY*) Cached;
+    _LIST_ENTRY* Cached = nullptr;
+    if (LoadTraceCache(&CachedWdFilterList, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Wd, Decode(WdFilterRuntimeDriversListSignature));
     if (!Match)
@@ -1500,8 +1512,8 @@ static _LIST_ENTRY* FindWdFilterList(address Wd)
 // The used-record count, from the `inc dword ptr [rip+disp]` in the same routine
 static uint32_t* FindWdFilterCount(address Wd)
 {
-    uint64_t Cached = __atomic_load_n(&CachedWdFilterCount, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (uint32_t*) Cached;
+    uint32_t* Cached = nullptr;
+    if (LoadTraceCache(&CachedWdFilterCount, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Wd, Decode(WdFilterRuntimeDriversCountSignature));
     if (!Match)
@@ -1530,8 +1542,8 @@ static uint32_t* FindWdFilterCount(address Wd)
 // The record array: a global pointer at count + 8 that the routine dereferences for every access
 static void** FindWdFilterArray(uint32_t* Count)
 {
-    uint64_t Cached = __atomic_load_n(&CachedWdFilterArray, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (void**) Cached;
+    void** Cached = nullptr;
+    if (LoadTraceCache(&CachedWdFilterArray, &Cached)) return Cached;
 
     void** Slot = (void**) ((uintptr_t) Count + WdFilterArrayFromCount);
     auto Array = (void**) *Slot;
@@ -1556,8 +1568,8 @@ static void** FindWdFilterArray(uint32_t* Count)
 // routine, so the result must land inside WdFilter.sys itself
 static MpFreeDriverInfoEx_t FindWdFilterFreeDriverInfo(address Wd)
 {
-    uint64_t Cached = __atomic_load_n(&CachedWdFilterFree, __ATOMIC_SEQ_CST);
-    if (Cached) return Cached == Failed ? nullptr : (MpFreeDriverInfoEx_t) Cached;
+    MpFreeDriverInfoEx_t Cached = nullptr;
+    if (LoadTraceCache(&CachedWdFilterFree, &Cached)) return Cached;
 
     address Match = ScanModuleImage(Wd, Decode(WdFilterFreeDriverInfoSignature));
     uint32_t CallOffset = 3;

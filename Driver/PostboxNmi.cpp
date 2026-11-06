@@ -601,16 +601,7 @@ bool PostboxNmiInstall()
 
     const uint32_t Copy = Entries < 256 ? Entries : 256;
     for (uint32_t i = 0; i < Copy; ++i) PostboxIdt[i] = Live[i];
-    for (uint32_t i = Copy; i < 256; ++i)
-    {
-        PostboxIdt[i].OffsetLow = 0;
-        PostboxIdt[i].Selector = 0;
-        PostboxIdt[i].Ist = 0;
-        PostboxIdt[i].Type = 0;
-        PostboxIdt[i].OffsetMid = 0;
-        PostboxIdt[i].OffsetHigh = 0;
-        PostboxIdt[i].Zero = 0;
-    }
+    PostboxWipe(&PostboxIdt[Copy], sizeof(PostboxIdtGate) * (256 - Copy));
 
     PostboxIdt[2] = WindowsNmi;
     PostboxIdt[2].Ist = WindowsNmi.Ist & 7;

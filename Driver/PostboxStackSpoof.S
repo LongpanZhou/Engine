@@ -29,38 +29,23 @@
 
     .text
 
-    .globl PostboxSpoofCall0
-    .globl PostboxSpoofCall1
-    .globl PostboxSpoofCall2
-    .globl PostboxSpoofCall3
-    .globl PostboxSpoofCall4
-    .globl PostboxSpoofCall5
-    .globl PostboxSpoofCall6
-    .globl PostboxSpoofCall7
-PostboxSpoofCall0:
-    movl $0, %eax
+# Eight fixed-arity entry stubs: EAX carries the arity, then the stub
+# tail-jumps to the shared frame builder.
+    .macro PostboxSpoofCallStub arity
+    .globl PostboxSpoofCall\arity
+PostboxSpoofCall\arity:
+    movl $\arity, %eax
     jmp PostboxShadowCall
-PostboxSpoofCall1:
-    movl $1, %eax
-    jmp PostboxShadowCall
-PostboxSpoofCall2:
-    movl $2, %eax
-    jmp PostboxShadowCall
-PostboxSpoofCall3:
-    movl $3, %eax
-    jmp PostboxShadowCall
-PostboxSpoofCall4:
-    movl $4, %eax
-    jmp PostboxShadowCall
-PostboxSpoofCall5:
-    movl $5, %eax
-    jmp PostboxShadowCall
-PostboxSpoofCall6:
-    movl $6, %eax
-    jmp PostboxShadowCall
-PostboxSpoofCall7:
-    movl $7, %eax
-    jmp PostboxShadowCall
+    .endm
+
+    PostboxSpoofCallStub 0
+    PostboxSpoofCallStub 1
+    PostboxSpoofCallStub 2
+    PostboxSpoofCallStub 3
+    PostboxSpoofCallStub 4
+    PostboxSpoofCallStub 5
+    PostboxSpoofCallStub 6
+    PostboxSpoofCallStub 7
 
 PostboxShadowCall:
     # Entry: eax=arity, rcx=target, rdx=A1, r8=A2, r9=A3, [rsp]=real return.

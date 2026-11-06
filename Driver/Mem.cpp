@@ -15,29 +15,25 @@ static uint64_t CachedPsLoadedModuleList = 0;
 static uint64_t PreStartNtoskrnl = 0;
 cr3 GetSystemCr3()
 {
-#ifdef POSTBOX_CHANNEL
     uint64_t Value = __atomic_load_n(&SystemCr3Value, __ATOMIC_SEQ_CST);
     if (!Value)
     {
+        _KPROCESS* SystemProcess;
+#ifdef POSTBOX_CHANNEL
         PostboxMemCaches* Caches = PostboxGetMemCaches();
         uint64_t PsInitial = Caches ? Caches->PsInitialSystemProcess : 0;
         if (!PsInitial)
             PsInitial = __atomic_load_n(&CachedPsInitialSystemProcess, __ATOMIC_SEQ_CST);
         if (!PsInitial)
             return cr3{0};
-        Value = ((_KPROCESS *) *(_KPROCESS **) (uintptr_t) PsInitial)->DirectoryTableBase;
-        __atomic_store_n(&SystemCr3Value, Value, __ATOMIC_SEQ_CST);
-    }
-    return cr3{Value};
+        SystemProcess = *(_KPROCESS **) (uintptr_t) PsInitial;
 #else
-    uint64_t Value = __atomic_load_n(&SystemCr3Value, __ATOMIC_SEQ_CST);
-    if (!Value)
-    {
-        Value = ((_KPROCESS *) *__imp_PsInitialSystemProcess)->DirectoryTableBase;
+        SystemProcess = (_KPROCESS *) *__imp_PsInitialSystemProcess;
+#endif
+        Value = SystemProcess->DirectoryTableBase;
         __atomic_store_n(&SystemCr3Value, Value, __ATOMIC_SEQ_CST);
     }
     return cr3{Value};
-#endif
 }
 
 // Claims an empty entry (all-zero) for a mapping, atomically, so a live mapping's entry is never taken
