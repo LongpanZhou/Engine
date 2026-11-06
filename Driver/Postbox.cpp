@@ -106,8 +106,6 @@ using FnKeStackAttachProcess = void (*)(void*, void*);      // PEPROCESS, PKAPC_
 using FnKeUnstackDetachProcess = void (*)(void*);           // PKAPC_STATE
 using FnPsAcquireProcessExitSynchronization = int32_t (*)(void*);
 using FnPsReleaseProcessExitSynchronization = void (*)(void*);
-using FnKeStackAttachProcess = void (*)(void*, void*);
-using FnKeUnstackDetachProcess = void (*)(void*);
 using FnKeWaitForSingleObject = int32_t (*)(void*, int32_t, int32_t, uint8_t, void*);
 using FnObReferenceObjectByHandle = int32_t (*)(void*, uint32_t, void*, int32_t, void**, void*);
 using FnPsCreateSystemThreadEvent = int32_t (*)(void**, uint32_t, void*, void*, void*, void*, void*);
@@ -1843,14 +1841,12 @@ static void PostboxNmiFrameTrampoline(PostboxState* S, PostboxMachineFrame* Fram
     Frame->Rsp = Rsp - 8;
 }
 
-extern "C" uint8_t PostboxNmiSanitizeEntry(void* Context, uint8_t Handled);
 extern "C" uint8_t PostboxNmiSanitizeCallback(void* Context, uint8_t Handled,
                                                uint64_t EntryRsp, uint64_t RetAddr)
 {
     (void) Handled;
-    // N-06: the callback is registered with a null context. Resolve the state
-    // from the image global so the KNMI node carries no pointer to the state
-    // page (node+0x10 was a deterministic state-page tell).
+    // The callback is registered with a null context. Resolve the state from the
+    // image global so the KNMI node carries no pointer to the state page.
     (void) Context;
     auto* S = PostboxStatePtr;
     if (!S || !S->NmiSanitize.Active || !S->NmiSanitize.ListHead) return 1;

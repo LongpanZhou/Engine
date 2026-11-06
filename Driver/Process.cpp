@@ -100,10 +100,7 @@ address EnumerateKProcess(const wchar_t *ProcessName)
         if (!(entry->DllBase && moduleName.Length && !(moduleName.Length & 1) && moduleName.Buffer))
             continue;
 
-        // Print info
-        // print(INFO("Module Name: %ws"), moduleName.Buffer);
-
-        // Str cmp
+        // Match the module name.
         if (WideEqualsIgnoreCase(moduleName.Buffer, ProcessName, moduleName.Length / sizeof(wchar_t)))
             return entry->DllBase;
     }
@@ -157,18 +154,12 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
         pCurrent = pCurrent->Flink;
         Count++;
 
-        // PID cmp
-        // print(INFO("Process Name: %s, PID: %p"), pProcess->ImageFileName, pProcess->UniqueProcessId);
         if (pProcess->UniqueProcessId == (void *) PID)
             return pProcess;
 
-        // Check if EProcess has ImageFilePointer n FilePath
+        // Skip entries without a file path.
         if (!pProcess->ImageFilePointer || !pProcess->ImageFilePointer->FileName.Length)
             continue;
-
-        // Print info
-        // print(INFO("File Path: %ws"),
-        //       pProcess->ImageFilePointer->FileName.Buffer);
 
         if (ProcessHasName(pProcess, ProcessName)) return pProcess;
     } while (pCurrent && pCurrent != pHead && Count < MaxProcessWalk);

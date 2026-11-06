@@ -183,31 +183,24 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         CleanExtraTraces(RegistryPath);
 #endif
 
-    // Debug-only self-test: checks the PTE_BASE extraction against the kernel's own MM routines.
-    // Release builds compile this out; both the call and the function are absent
+    // Debug-only self-tests. Release builds compile both the calls and the
+    // verifier functions out.
 #ifdef DEBUG
     print(INFO("DriverEntry: step 0.5 VerifyPteBase()"));
     if (!VerifyPteBase())
         print(ERROR("DriverEntry: VerifyPteBase() failed"));
-#endif
 
-    // Debug-only self-test: runs every hand-written memory path against the kernel's MM routines.
-    // Release builds compile this out; both the call and the function are absent
-#ifdef DEBUG
     print(INFO("DriverEntry: step 0.6 VerifyMemory()"));
-    if (!VerifyMemory()) print(WARN("DriverEntry: VerifyMemory() reported failures (see output above)"));
-#endif
+    if (!VerifyMemory())
+        print(WARN("DriverEntry: VerifyMemory() reported failures (see output above)"));
 
-    // Debug-only self-test: the pre-start ntoskrnl data-export cache must match the
-    // import slots, and the SEED-XOR name decode must recover the plaintext.
-#ifdef DEBUG
+    // The pre-start data-export cache must match the import slots, and the
+    // SEED-XOR name decode must recover the plaintext.
     print(INFO("DriverEntry: step 0.7 VerifyMemSetPreStartNtoskrnl()"));
     if (!VerifyMemSetPreStartNtoskrnl((uint64_t) (uintptr_t) GetNtoskrnl()))
         print(ERROR("DriverEntry: VerifyMemSetPreStartNtoskrnl() failed"));
-#endif
 
-    // Debug-only self-test: EPROCESS/module enumeration against the kernel anchors.
-#ifdef DEBUG
+    // EPROCESS/module enumeration against the kernel anchors.
     print(INFO("DriverEntry: step 0.8 VerifyProcessEnumeration()"));
     if (!VerifyProcessEnumeration())
         print(ERROR("DriverEntry: VerifyProcessEnumeration() failed"));
