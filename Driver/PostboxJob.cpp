@@ -117,35 +117,27 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
     PostboxJobImports Imports{};
     PostboxJobTakeImports(Cfg, &Imports);
+
+    auto FailEarly = [&](uint32_t Code) -> bool
+    {
+        PostboxStartFailure = Code;
+        WipeConfigKey();
+        PostboxWipe(&Imports, sizeof(Imports));
+        PostboxWipe(&Cfg, sizeof(Cfg));
+        return false;
+    };
+
     if (!Imports.PsGetCurrentProcess || !Imports.PsLookupProcessByProcessId ||
         !Imports.ObDereferenceObject || !Imports.MmCopyVirtualMemory ||
         !Imports.AcquireExitSync || !Imports.ReleaseExitSync || !Imports.CreateTime)
-    {
-        PostboxStartFailure = 47;
-        WipeConfigKey();
-        PostboxWipe(&Imports, sizeof(Imports));
-        PostboxWipe(&Cfg, sizeof(Cfg));
-        return false;
-    }
+        return FailEarly(47);
 
     if (!PostboxJobLayoutOk(Imports))
-    {
-        PostboxStartFailure = 49;
-        WipeConfigKey();
-        PostboxWipe(&Imports, sizeof(Imports));
-        PostboxWipe(&Cfg, sizeof(Cfg));
-        return false;
-    }
+        return FailEarly(49);
 
     void* Current = Imports.PsGetCurrentProcess();
     if (!Current)
-    {
-        PostboxStartFailure = 47;
-        WipeConfigKey();
-        PostboxWipe(&Imports, sizeof(Imports));
-        PostboxWipe(&Cfg, sizeof(Cfg));
-        return false;
-    }
+        return FailEarly(47);
 
     // Take the master out of both config copies before touching the section.
     // The loader-owned page is writable; the stack copy is wiped immediately.
