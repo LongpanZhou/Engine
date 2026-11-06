@@ -5,13 +5,13 @@
 // the handoff and std handles inherited; there is no named Local\ object and no
 // loader-side OpenFileMapping.
 #include <windows.h>
-#include <bcrypt.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include "../Common/Postbox.h"
 #include "../Common/PostboxCrypto.h"
+#include "../../mapload/controller/inhouse_crypto.h"
 #include "pure.h"
 
 struct ClientSession
@@ -43,8 +43,7 @@ struct ClientSession
 
 static bool RandomBytes(void* Buffer, size_t Size)
 {
-    return BCryptGenRandom(nullptr, static_cast<PUCHAR>(Buffer), static_cast<ULONG>(Size),
-                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
+    return mapload::inh::RandomBytes(Buffer, Size);
 }
 
 // The master key must stay readable until the loader copies it. It lives in a
@@ -490,7 +489,7 @@ int PostboxClientMain(int argc, char** argv)
     if (!RandomBytes(Master, sizeof(Master)) || !RandomBytes(&SessionId, sizeof(SessionId)) ||
         SessionId == 0)
     {
-        PB_PRINTF("postbox: BCryptGenRandom failed\n");
+        PB_PRINTF("postbox: in-house RandomBytes failed\n");
         return 1;
     }
 
