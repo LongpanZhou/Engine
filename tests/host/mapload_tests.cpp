@@ -266,9 +266,6 @@ static void TestApplyRelocs()
     const uint64_t pre = 0x1400000000001234ull;
     memcpy(image.data() + 0x1010, &pre, 8);
 
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
-
     mapload::mapper::RelocProbe probe{};
     CHECK(mapload::mapper::ApplyRelocs(image.data(), 0x2000, deltaBase, &probe));
 
@@ -288,28 +285,22 @@ static void TestApplyRelocs()
 static void TestApplyRelocsRejects()
 {
     auto image = BuildMiniPe(0, 16);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0, 16};
     CHECK(!mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
     // directory range outside the image: {0x1FF8, 16} ends at 0x2008 > 0x2000,
     // rejected by the RangeInImage guard before any block is read
     image = BuildMiniPe();
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1FF8, 16};
     CHECK(!mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
     // malformed block: a zero-filled block has SizeOfBlock == 0, rejected by
     // the per-block sanity check
     image = BuildMiniPe(0x1F00, 16);
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1F00, 16};
     CHECK(!mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
     // block claiming more bytes than the directory grants -> malformed
     image = BuildMiniPe(0x1800, 16);
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     auto* rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
     rel->VirtualAddress = 0x1000;
     rel->SizeOfBlock = 0x1000;                    // larger than dir size
@@ -318,8 +309,6 @@ static void TestApplyRelocsRejects()
     // unsupported relocation type -> reject (type 6 = IMAGE_REL_BASED_SECTION;
     // some SDK headers omit it, so aim for a type that never ships on x64)
     image = BuildMiniPe(0x1800, 16);
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
     rel->VirtualAddress = 0x1000;
     rel->SizeOfBlock = sizeof(IMAGE_BASE_RELOCATION) + 1 * sizeof(WORD);
@@ -332,8 +321,6 @@ static void TestApplyRelocsRejects()
     // plus the 12-bit offset, so the block VA itself must sit at the top of the
     // image (target = 0x1F00 + 0x0F9 = 0x1FF9; 8 bytes needed, 7 remain).
     image = BuildMiniPe(0x1F00, 16);
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1F00, 16};
     rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1F00);
     rel->VirtualAddress = 0x1F00;
     rel->SizeOfBlock = sizeof(IMAGE_BASE_RELOCATION) + 1 * sizeof(WORD);
@@ -347,13 +334,9 @@ static void TestApplyRelocsEmptyDirectory()
     // A nonzero RVA with Size 0 short-circuits to "no relocations" (true), and
     // a fully empty directory {0,0} is the normal no-reloc case.
     auto image = BuildMiniPe(0x1800, 0);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 0};
     CHECK(mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
     image = BuildMiniPe();
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0, 0};
     CHECK(mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 }
 
@@ -362,8 +345,6 @@ static void TestApplyRelocsHighlow()
     // HIGHLOW (type 3) is unexpected on x64 but still applied: the low 32 bits
     // get the delta and the rest of the image is untouched.
     auto image = BuildMiniPe(0x1800, 16);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     auto* rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
     rel->VirtualAddress = 0x1000;
     rel->SizeOfBlock = sizeof(IMAGE_BASE_RELOCATION) + 1 * sizeof(WORD);
@@ -376,8 +357,6 @@ static void TestApplyRelocsHighlow()
 
     // HIGHLOW target outside the image: block VA 0x1FFE + 4 bytes > 0x2000
     image = BuildMiniPe(0x1800, 16);
-    nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
-    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
     rel->VirtualAddress = 0x1FFE;
     rel->SizeOfBlock = sizeof(IMAGE_BASE_RELOCATION) + 1 * sizeof(WORD);
@@ -417,10 +396,6 @@ static void AddNtImport(std::vector<uint8_t>& image, uint32_t dirRva)
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {dirRva, sizeof(IMAGE_IMPORT_DESCRIPTOR) * 2};
 }
-
-// ===========================================================================
-// 2. mapper/map.cpp — import resolution
-// ===========================================================================
 
 static void TestResolveImportsOk()
 {

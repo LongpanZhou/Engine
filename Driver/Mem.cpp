@@ -423,10 +423,14 @@ void MemSetPreStartNtoskrnl(uint64_t Base)
         CachedPsLoadedModuleList =
             (uint64_t) (uintptr_t) FindFuncExports((address) Base, PsLoadedName);
 
-    for (uint32_t i = 0; i < sizeof(PsInitialName); ++i)
-        ((volatile char*) PsInitialName)[i] = 0;
-    for (uint32_t i = 0; i < sizeof(PsLoadedName); ++i)
-        ((volatile char*) PsLoadedName)[i] = 0;
+    // Volatile zero: the compiler must not elide the wipe of either stack buffer
+    auto WipeName = [](char (&Name)[32])
+    {
+        for (uint32_t i = 0; i < sizeof(Name); ++i)
+            ((volatile char*) Name)[i] = 0;
+    };
+    WipeName(PsInitialName);
+    WipeName(PsLoadedName);
 #endif // POSTBOX_JOB_ONLY
 }
 

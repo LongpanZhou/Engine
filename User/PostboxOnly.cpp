@@ -1,5 +1,4 @@
-// Client-only entry point: links PostboxClient.cpp without the removed legacy
-// shared-memory client. This is the product client binary.
+// Entry point for the Postbox client binary.
 #include <windows.h>
 
 int PostboxClientMain(int argc, char** argv);

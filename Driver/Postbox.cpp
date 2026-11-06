@@ -488,7 +488,8 @@ PostboxMemCaches* PostboxGetMemCaches()
 static uint64_t PostboxImportBase(const PostboxState* S)
 {
     if (!S) return 0;
-    if (PostboxCtx(S) && PostboxCtx(S)->ImportBase) return PostboxCtx(S)->ImportBase;
+    const PostboxWorkContext* Ctx = PostboxCtx(S);
+    if (Ctx && Ctx->ImportBase) return Ctx->ImportBase;
     return S->ImportBase;
 }
 
@@ -500,18 +501,17 @@ static uint32_t PostboxRva(address Fn)
                ? (uint32_t) (Value - Nt) : 0;
 }
 
-static address PostboxImport(uint32_t Rva)
-{
-    const uint64_t Nt = PostboxImportBase(PostboxStatePtr);
-    return (Rva && Nt) ? (address) (uintptr_t) (Nt + Rva) : (address) 0;
-}
-
 // Teardown paths exchange PostboxStatePtr to null before they call the saved
 // helpers, so they resolve the RVA against the state/Ctx they already own.
 static address PostboxImportFrom(const PostboxState* S, uint32_t Rva)
 {
     const uint64_t Nt = PostboxImportBase(S);
     return (Rva && Nt) ? (address) (uintptr_t) (Nt + Rva) : (address) 0;
+}
+
+static address PostboxImport(uint32_t Rva)
+{
+    return PostboxImportFrom(PostboxStatePtr, Rva);
 }
 
 #define g_KeInitializeTimerEx (PostboxImport(PostboxStatePtr->Imports.KeInitializeTimerEx))
@@ -3185,17 +3185,20 @@ static bool PostboxArm(uint32_t PeriodMs, uint32_t ToleranceMs)
     Due.QuadPart = -((int64_t) PeriodMs * 10000);
     const uint32_t Period = PeriodMs;
 #endif
+    PostboxWorkContext* Ctx = PostboxCtx(PostboxStatePtr);
+    if (!Ctx) return false;
     return PostboxSetCoalescableTimer(
-        &PostboxCtx(PostboxStatePtr)->Timer, Due, Period, ToleranceMs, &PostboxCtx(PostboxStatePtr)->Dpc) == 0;
+        &Ctx->Timer, Due, Period, ToleranceMs, &Ctx->Dpc) == 0;
 }
 
 // Slow the timer after a run of idle polls. Also called on a failed lookup/header read.
 static void PostboxIdleTick()
 {
-    if (PostboxStatePtr && PostboxCtx(PostboxStatePtr) &&
-        (PostboxCtx(PostboxStatePtr)->Event ||
-         PostboxCtx(PostboxStatePtr)->EventThread))
-        return;
+    if (PostboxStatePtr)
+    {
+        const PostboxWorkContext* Ctx = PostboxCtx(PostboxStatePtr);
+        if (Ctx && (Ctx->Event || Ctx->EventThread)) return;
+    }
 #ifdef NMI_SANITIZE
     // The NMI monitor runs on this worker. The 4 ms cadence is only needed while
     // the sanitizer is active, to keep its callback at the head of the detector's

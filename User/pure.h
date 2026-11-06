@@ -1,13 +1,13 @@
 #pragma once
 // ---------------------------------------------------------------------------
-// Engine-ci/User/pure.h — PostboxClient helpers with no Win32 calls, kept here
-// so the host unit tests can exercise the argument parser and stop policy.
+// Engine-ci/User/pure.h — PostboxClient helpers with no Win32 calls: argument
+// parsing and stop policy.
 // ---------------------------------------------------------------------------
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
-// Test-only client modes.
+// Optional client modes.
 struct ClientOptions
 {
     bool Kill;
@@ -16,8 +16,7 @@ struct ClientOptions
     const char* LoaderPath;
     const char* LoaderArgs;
 #ifdef POSTBOX_SELFTEST
-    // The read/write/invalid/bulk sequence is a test harness, not a product
-    // default. It is compiled only into the explicit test client.
+    // Enabled only with POSTBOX_SELFTEST.
     bool SelfTest;
 #endif
 #ifdef NMI_PROBE
@@ -64,8 +63,8 @@ inline bool ParseU32Option(int argc, char** argv, int& i, uint32_t& Out,
     return true;
 }
 
-// Flags may appear in any order. Unrecognized arguments are ignored, which keeps the
-// User.exe entry point working: it forwards its own "--postbox" as argv[1].
+// Flags may appear in any order. Unrecognized arguments are ignored, so the
+// User.exe wrapper's "--postbox" argument is accepted.
 inline bool ParseArguments(int argc, char** argv, ClientOptions& Options)
 {
     for (int i = 1; i < argc; ++i)

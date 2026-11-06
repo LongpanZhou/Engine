@@ -1,9 +1,9 @@
-// Postbox client: the user side of the timer/work-item channel. The mailbox is a normal
-// private page owned by this process; the request loop does not touch the section or any
-// cross-process API. Bootstrap uses one unnamed pagefile-backed section that carries
-// {pid, VA, key, session, create time} to the loader. The client spawns the loader as a
-// child with only that section handle inherited; there is no named Local\ object and no
-// loader-side OpenFileMapping. The client pings automatically after the handshake.
+// Postbox client: userspace side of the mailbox protocol. The mailbox is a private
+// page in this process; the request loop does not touch the section or any
+// cross-process API. Bootstrap passes {pid, VA, key, session, create time} to the
+// loader through one unnamed pagefile-backed section handle. The client spawns the
+// loader as a child with only that handle inherited; there is no named Local\ object
+// and no loader-side OpenFileMapping.
 #include <windows.h>
 #include <bcrypt.h>
 #include <cstddef>
@@ -22,8 +22,8 @@ struct ClientSession
     uint32_t Sequence;
     uint32_t Pid;
     int32_t Status;
-    // Master key held only on this stack session until the loader is ready.
-    // Keeping it out of a fixed .data global removes the V-06 static offset.
+    // Master key held only in this stack session until the loader is ready.
+    // Keeping it out of a fixed .data global avoids a static offset.
     uint8_t HandoffKey[32];
     bool HandoffKeyPending;
 
@@ -39,7 +39,7 @@ struct ClientSession
 };
 
 // ClientOptions / ParseMilliseconds / ParseArguments / PlanStopBestEffort live in
-// pure.h (host-unit-tested).
+// pure.h.
 
 static bool RandomBytes(void* Buffer, size_t Size)
 {
@@ -58,8 +58,8 @@ static bool RandomBytes(void* Buffer, size_t Size)
 // session keys are already derived, so the client keeps working if the loader was
 // fast.
 #ifdef POSTBOX_PRODUCT
-// The product client is a windowless GUI binary. No console/diagnostic
-// strings are linked and no inherited std handle is written.
+// Windowless GUI build: no console/diagnostic strings are linked and no
+// inherited std handle is written.
 #define PB_PRINTF(...) ((void) 0)
 #define PB_FLUSH() ((void) 0)
 #else
@@ -131,8 +131,8 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
 
     char CommandLine[2048] = {};
 #ifdef POSTBOX_PRODUCT
-    // No protocol argv. The section handle travels in the inherited
-    // standard-input slot.
+    // No protocol argv under POSTBOX_PRODUCT. The section handle travels in the
+    // inherited standard-input slot.
     const int Written = std::snprintf(CommandLine, sizeof(CommandLine),
                                       "\"%s\"", Options.LoaderPath);
 #else
@@ -150,8 +150,8 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
 
 #ifndef POSTBOX_PRODUCT
     // Gather the client's own std handles. Under cmd's `> log` redirection these are
-    // real file handles; a NULL on any side falls back to the pre-fix behaviour, which
-    // is safe for the GUI loader and must not regress it.
+    // real file handles; a NULL handle falls back to the default and is safe for the
+    // GUI loader.
     HANDLE Std[3];
     Std[0] = GetStdHandle(STD_INPUT_HANDLE);
     Std[1] = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -435,7 +435,7 @@ static void StopBestEffort(PostboxHeader* Header, uint8_t* Data, ClientSession& 
 // issued, so the mailbox is quiet except for pings. Hold runs
 // only after the first ping/ACK, i.e. after the loader's bootstrap has already completed.
 // Ping mode is also a liveness probe; a failure tears the session down like any other
-// test failure.
+// request failure.
 static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
                         uint32_t HoldMs, uint32_t HoldPingMs)
 {
@@ -491,16 +491,14 @@ int PostboxClientMain(int argc, char** argv)
     (void) argc;
     (void) argv;
 #else
-    // Production default: no loader stdout blueprint. Test harnesses can override
-    // with --loader-args when they need the loader's evidence lines.
+    // Default loader arguments omit stdout output; --loader-args can override them.
     Options.LoaderArgs = "--sys DriverPlain.sys --provider pte --quiet";
     if (!ParseArguments(argc, argv, Options))
         return 1;
 #endif
 
-    // No dedicated mailbox VAD, guard pages, or pad VAD. The control block and
-    // body live in the client image's own .bss. The driver is given the small
-    // control-block VA and the body VA per request.
+    // The control block and body live in the client image's own .bss. The driver
+    // is given the small control-block VA and the body VA per request.
     PostboxHeader* Header = &g_Header;
     uint8_t* Data = g_Data;
     std::memset(Header, 0, sizeof(*Header));
@@ -574,8 +572,8 @@ int PostboxClientMain(int argc, char** argv)
     if (!g_Event)
         g_Event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
-    // One ping stays in the mailbox until the driver starts: the timer's first work item
-    // sees it. This makes the client/loader order irrelevant and keeps the lab scripted.
+    // The first ping remains in the mailbox until the driver starts, so
+    // client/loader start order does not matter.
     if (!Submit(Header, Data, S, pb_ping, (uint64_t) (uintptr_t) g_Event, 0, 60000))
     {
         PB_PRINTF("ping: timeout or auth failure (driver not mapped, wrong pid/VA/CreateTime, "
@@ -594,18 +592,18 @@ int PostboxClientMain(int argc, char** argv)
     // The loader has copied the handoff; do not leave the master key in the section.
     CloseHandoffSection(S);
 
-    // Deterministic dead-client test: exit abruptly after a successful ping and the wipe,
-    // with no pb_stop, so the driver must notice the client is gone on its own.
+    // Kill mode exits after a successful ping and wipe without pb_stop, so the
+    // driver must detect the dead client on its own.
     if (Options.Kill)
     {
         PB_PRINTF("kill: terminating without pb_stop\n");
         PB_FLUSH();
-        // D-05: TerminateProcess skips the ClientSession destructor, so wipe the
+        // TerminateProcess skips the ClientSession destructor, so wipe the
         // working keys and the mailbox explicitly before the abrupt exit.
         pb::WipePostboxKeys(&S.Keys);
         SecureZeroMemory(&g_Header, sizeof(g_Header));
         SecureZeroMemory(g_Data, sizeof(g_Data));
-        // Do not leave a fixed test exit code as a kill-path signature.
+        // Do not leave a fixed exit code as a kill-path signature.
         uint32_t KillExit = 0;
         if (!RandomBytes(&KillExit, sizeof(KillExit)))
             KillExit = static_cast<uint32_t>(GetTickCount());
@@ -615,9 +613,8 @@ int PostboxClientMain(int argc, char** argv)
     }
 
 #ifdef POSTBOX_SELFTEST
-    // The functional self-test is compiled only into the explicit test client.
-    // Compiling it out removes fixed constants, invalid accesses, and test
-    // strings from a shipping binary.
+    // POSTBOX_SELFTEST: functional read/write/invalid/bulk tests; compiled only
+    // into the test client.
     if (Options.SelfTest)
     {
     int x = 9999;
@@ -654,9 +651,8 @@ int PostboxClientMain(int argc, char** argv)
         return 1;
     }
 
-    // Invalid read: the driver returns C0000005 with no body. This checks that an error
-    // response (BodyLen=0) still verifies; the old client used the requested Size and
-    // misreported every failed read as an auth failure.
+    // Invalid read: the driver returns C0000005 with no body. An error response
+    // (BodyLen=0) must still verify; do not use the requested read Size.
     if (!Submit(Header, Data, S, pb_read, 1, sizeof(x), 3000))
     {
         PB_PRINTF("bad read: timeout or auth failure\n");
@@ -733,10 +729,9 @@ int PostboxClientMain(int argc, char** argv)
 #endif // POSTBOX_SELFTEST
 
 #ifdef NMI_PROBE
-    // Test-only constructed-IDT gate self-test: install the gate, deliver one
-    // self-NMI, consume it in the stub, restore the Windows IDT, and report the
-    // handled count. Chained hardware NMIs during the gated window are the
-    // historical 0x3B source; run with the detector sending NMIs to reproduce.
+    // Constructed-IDT gate: install the gate, deliver one self-NMI, consume it in
+    // the stub, restore the Windows IDT, and report the handled count. Chained
+    // hardware NMIs during the gated window can bugcheck 0x3B.
     if (Options.NmiGate)
     {
         // Address=1: quick install/self-test/uninstall. Address=2: hold the gate
@@ -776,10 +771,10 @@ int PostboxClientMain(int argc, char** argv)
         SecureZeroMemory(Data, PostboxDataMax);
     }
 
-    // Test-only NMI callback probe. The driver registers KeRegisterNmiCallback,
+    // NMI callback probe. The driver registers KeRegisterNmiCallback,
     // sends HalSendNMI to each core, and reports the interrupted machine frame.
-    // InModule=0 for the mapped image is the expected detector hit; it proves the
-    // callback saw execution outside PsLoadedModuleList.
+    // InModule=0 for the mapped image is the expected detector hit: the callback
+    // saw execution outside PsLoadedModuleList.
     if (Options.NmiProbe)
     {
         if (!Submit(Header, Data, S, pb_nmi_probe, 0, 0, 20000))
@@ -815,8 +810,8 @@ int PostboxClientMain(int argc, char** argv)
         SecureZeroMemory(Data, PostboxDataMax);
     }
 
-    // Test-only mapped-code window: hold the driver inside its own image so an
-    // external NMI sampler (donnaskiez/nmi) can catch a RIP outside PsLoadedModuleList.
+    // Mapped-code window: hold the driver in its own image long enough for an
+    // external NMI sampler to observe a RIP outside PsLoadedModuleList.
     if (Options.NmiSpinMs != 0)
     {
         const uint32_t SpinMs = Options.NmiSpinMs;
@@ -838,8 +833,8 @@ int PostboxClientMain(int argc, char** argv)
 
     if (Options.NmiStatus)
     {
-        // Test-only: prove the sanitizer activated (including after a late
-        // detector load) and show the last record it rewrote.
+        // Verify the sanitizer activated (including after a late detector load)
+        // and show the last record it rewrote.
         if (!Submit(Header, Data, S, pb_nmi_status, 0, 0, 5000))
         {
             PB_PRINTF("nmi status: timeout or auth failure\n");
@@ -922,8 +917,8 @@ int PostboxClientMain(int argc, char** argv)
     }
 #endif
 
-    // Test-only hold: run after the functional tests, but before pb_stop, so the
-    // driver keeps its fast timer for the duration.
+    // Hold runs after the functional tests but before pb_stop, so the driver
+    // keeps its fast timer for the duration.
     if (Options.HoldMs != 0)
     {
         if (!HoldSession(Header, Data, S, Options.HoldMs, Options.HoldPingMs))
@@ -933,8 +928,8 @@ int PostboxClientMain(int argc, char** argv)
 #ifdef NMI_PROBE
     if (Options.NmiStatus)
     {
-        // Post-hold read: proves the APC stackwalk countermeasure ran while the
-        // mapped threads were alive, not just during the short NMI window.
+        // Post-hold status read: verifies the APC stackwalk countermeasure while
+        // mapped threads were alive.
         if (Submit(Header, Data, S, pb_nmi_status, 0, 0, 5000))
         {
             PostboxNmiStatus St{};
@@ -963,8 +958,7 @@ int PostboxClientMain(int argc, char** argv)
         SecureZeroMemory(g_Data, sizeof(g_Data));
     }
 
-    // The loader owns provider cleanup after the channel stops. Wait for it so a
-    // scripted caller that immediately queries services sees the final state.
+    // Wait for the loader to finish provider cleanup after the channel stops.
     if (g_LoaderProcess)
     {
         WaitForSingleObject(g_LoaderProcess, 30000);

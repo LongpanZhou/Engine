@@ -289,8 +289,8 @@ static bool ForEachPiDDBEntry(_LIST_ENTRY* Head, F Visitor)
         // MaxPiDDBEntries entries counts as complete, and a null next pointer counts as damage
         if (Link == Head) return true;
 
-        // Validate the link before reading through it: the old order read Link->Flink first, so a
-        // corrupt Head->Flink faulted before the IsKernelPointer guard could reject it
+        // Validate the link before reading through it; a corrupt Head->Flink would otherwise fault
+        // before the IsKernelPointer guard could reject it
         if (!IsKernelPointer((uint64_t) Link) || Walked >= MaxPiDDBEntries)
         {
             print(WARN("PiDDB: malformed link %p, walk stopped"), (void *) Link);
@@ -352,7 +352,7 @@ static bool ResolvePiDDBRoutines()
 }
 
 // A record belongs to this driver when it still carries the loader's name, or when it was camouflaged
-// by an older load and carries this binary's timestamp under a different name. A zero timestamp is
+// by a previous load and carries this binary's timestamp under a different name. A zero timestamp is
 // never used as a wildcard
 static bool PiDDBEntryIsTarget(const _PiDDB_CACHE_ENTRY* Entry, const _UNICODE_STRING* Name, uint32_t Timestamp)
 {
@@ -361,8 +361,8 @@ static bool PiDDBEntryIsTarget(const _PiDDB_CACHE_ENTRY* Entry, const _UNICODE_S
 }
 
 // Put the loader's original name back before touching the AVL tree. The tree still positions the node
-// by the key it was inserted with; the old camouflage changed only the stored name, so restoring it
-// makes RtlDeleteElementGenericTableAvl's key search reach the node again
+// by the key it was inserted with; the stored name was changed but the insertion key was not, so
+// restoring it makes RtlDeleteElementGenericTableAvl's key search reach the node again
 static bool RestorePiDDBEntryName(_PiDDB_CACHE_ENTRY* Entry, const _UNICODE_STRING* Original)
 {
     if (!Entry->DriverName.Buffer || !Original->Buffer || (Original->Length & 1) ||
@@ -866,7 +866,7 @@ static void WipeMmUnloadName(_MM_UNLOADED_DRIVER* Entry)
 }
 
 // Remove every matching record in one pass: survivors compact down over the holes, past-count slots
-// are zeroed. The old code removed one record per pass and chased duplicates with up to four passes
+// are zeroed
 static uint32_t RemoveMmUnloadRecords(const wchar_t* DriverName, _MM_UNLOADED_DRIVER* Table, uint32_t* Count, bool Filled)
 {
     uint32_t Removed = 0;
@@ -965,7 +965,7 @@ bool ClearMmUnloadedDrivers(const _UNICODE_STRING* Target, uint32_t Timestamp)
     // Zero-API: no ExAcquireResourceExclusiveLite around the rewrite. The array is only touched on the
     // load/unload path; a concurrent kernel insert would be another driver unloading at this instant.
     // The count update in RemoveMmUnloadRecords is clamped, so a stale read cannot underflow it.
-    // One pass removes every matching record; duplicates no longer need the old four-pass chase
+    // One pass removes every matching record
     uint32_t Removed = RemoveMmUnloadRecords(Target->Buffer, Table, Count, IsMmUnloadedFilled(Table));
     bool Modified = Removed != 0;
     if (Modified) NormalizeMmUnloadTimes(Table);
@@ -1848,8 +1848,8 @@ void VerifyWdFilterDriverList(const _UNICODE_STRING* Target, uint32_t Timestamp)
 }
 
 // One pass over the four load traces, each its own small cleaner above. Runs at load (step 0, wiping
-// what earlier cycles left) and at unload (dropping records from previous cycles; whatever MM adds
-// after the unload callback returns is prevented by DriverExit zeroing BaseDllName.Length)
+// records from earlier loads) and at unload (dropping this load's records; whatever MM adds after the
+// unload callback returns is prevented by DriverExit zeroing BaseDllName.Length)
 bool CleanDriverTraces(win::DRIVER_OBJECT* DriverObject)
 {
     // A manual map has no loader-created DriverSection, so none of these records can belong to this

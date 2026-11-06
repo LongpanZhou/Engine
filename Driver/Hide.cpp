@@ -122,8 +122,8 @@ struct HiddenObjectState
 
 HiddenObjectState HiddenObject;
 
-// Removes the driver object's name from the object directory, so \Driver walks (the reference tool's
-// "validate driver objects" check) no longer see it. All manual: find the name info, pin object + name
+// Removes the driver object's name from the object directory, so \Driver walks (an external
+// driver-object check) no longer see it. All manual: find the name info, pin object + name
 // info, then splice the name's chain node out of the hash bucket
 bool HideDriverObject(win::DRIVER_OBJECT *DriverObject)
 {
@@ -225,8 +225,8 @@ bool UnhideDriverObject()
     }
 
     // Splice into the CURRENT chain: overwriting the slot instead orphaned objects inserted during the
-    // hide window. Byte-identical to the old relink when nothing changed. Known narrow race: if the
-    // node whose ChainLink IS the saved slot was removed during the window, this write lands in freed pool
+    // hide window. Known narrow race: if the node whose ChainLink IS the saved slot was removed during
+    // the window, this write lands in freed pool
     HiddenObject.Entry->ChainLink = *HiddenObject.Slot;
     *HiddenObject.Slot = HiddenObject.Entry;
 
@@ -465,7 +465,7 @@ bool RelinkDriverIntoModuleList(win::DRIVER_OBJECT *DriverObject)
     _LIST_ENTRY *Head = (_LIST_ENTRY *) __imp_PsLoadedModuleList;
 
     // Attached entries are never self-linked (even a one-module list wraps through the head), so one
-    // compare replaces the old head walk
+    // compare suffices
     if (Links->Flink != Links)
     {
         print(INFO("RelinkDriver: entry %p already attached, skipping"), (void *) Entry);

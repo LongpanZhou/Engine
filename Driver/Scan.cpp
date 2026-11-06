@@ -225,29 +225,47 @@ address SectionScan(address BaseAddress, const char *SectionName, const char *Si
     return SignatureScan(sectionStart, sectionEnd, Signature, Size);
 }
 
+// The three export arrays plus their entry count, from the image's DataDirectory[0]
+struct ExportTable
+{
+    uint32_t *Functions;
+    uint16_t *Ordinals;
+    uint32_t *Names;
+    uint32_t Count;
+};
+
+// Shared DOS/NT/export-directory prologue for both lookups below. False when the image has no
+// export directory
+static bool GetExportTable(address BaseAddress, ExportTable &Table)
+{
+    if (!BaseAddress) return false;
+
+    auto dosHeader = (_IMAGE_DOS_HEADER *) BaseAddress;
+    auto ntHeader = (_IMAGE_NT_HEADERS64 *) (BaseAddress + dosHeader->e_lfanew);
+    auto &dataDir = ntHeader->OptionalHeader.DataDirectory[0];
+    if (!dataDir.VirtualAddress) return false;
+
+    auto exportDir = (_IMAGE_EXPORT_DIRECTORY *) (BaseAddress + dataDir.VirtualAddress);
+    Table.Functions = (uint32_t *) (BaseAddress + exportDir->AddressOfFunctions);
+    Table.Ordinals = (uint16_t *) (BaseAddress + exportDir->AddressOfNameOrdinals);
+    Table.Names = (uint32_t *) (BaseAddress + exportDir->AddressOfNames);
+    Table.Count = exportDir->NumberOfNames;
+    return true;
+}
+
 // Lazy Import: resolves a name through the image's export table, so no import table entries are
 // created (data exports come back as the variable's address)
 address FindFuncExports(address BaseAddress, const char *FuncName)
 {
-    if (!BaseAddress) return nullptr;
-
-    // DataDirectory[0] is the export directory; an image without one has nothing to resolve
-    auto dosHeader = (_IMAGE_DOS_HEADER *) BaseAddress;
-    auto ntHeader = (_IMAGE_NT_HEADERS64 *) (BaseAddress + dosHeader->e_lfanew);
-    auto &dataDir = ntHeader->OptionalHeader.DataDirectory[0];
-    if (!dataDir.VirtualAddress) return nullptr;
-
-    auto exportDir = (_IMAGE_EXPORT_DIRECTORY *) (BaseAddress + dataDir.VirtualAddress);
-    uint32_t *functions = (uint32_t *) (BaseAddress + exportDir->AddressOfFunctions);
-    uint16_t *ordinals = (uint16_t *) (BaseAddress + exportDir->AddressOfNameOrdinals);
-    uint32_t *names = (uint32_t *) (BaseAddress + exportDir->AddressOfNames);
+    ExportTable Table{};
+    if (!GetExportTable(BaseAddress, Table)) return nullptr;
 
     // Loop through export table
-    for (uint32_t i = 0; i < exportDir->NumberOfNames; ++i)
+    for (uint32_t i = 0; i < Table.Count; ++i)
     {
-        const char *funcName = (const char *) (BaseAddress + names[i]);
+        const char *funcName = (const char *) (BaseAddress + Table.Names[i]);
         if (StringEquals(funcName, FuncName))
-            return BaseAddress + functions[ordinals[i]];
+            return BaseAddress + Table.Functions[Table.Ordinals[i]];
     }
 
     print(ERROR("EXPORT FUNCTION NOT FOUND!"));
@@ -262,31 +280,22 @@ void FindFuncExportsBatch(address BaseAddress, const char *const *Names, address
     for (uint32_t i = 0; i < Count; ++i)
         Results[i] = nullptr;
 
-    if (!BaseAddress) return;
-
-    auto dosHeader = (_IMAGE_DOS_HEADER *) BaseAddress;
-    auto ntHeader = (_IMAGE_NT_HEADERS64 *) (BaseAddress + dosHeader->e_lfanew);
-    auto &dataDir = ntHeader->OptionalHeader.DataDirectory[0];
-    if (!dataDir.VirtualAddress) return;
-
-    auto exportDir = (_IMAGE_EXPORT_DIRECTORY *) (BaseAddress + dataDir.VirtualAddress);
-    uint32_t *functions = (uint32_t *) (BaseAddress + exportDir->AddressOfFunctions);
-    uint16_t *ordinals = (uint16_t *) (BaseAddress + exportDir->AddressOfNameOrdinals);
-    uint32_t *names = (uint32_t *) (BaseAddress + exportDir->AddressOfNames);
+    ExportTable Table{};
+    if (!GetExportTable(BaseAddress, Table)) return;
 
     // One pass over the exports, stopping once everything on the wanted list is found. The
     // wanted list is a handful of names, so the inner compare loop is negligible next to the
     // table walk it saves
     uint32_t Missing = Count;
-    for (uint32_t i = 0; i < exportDir->NumberOfNames && Missing; ++i)
+    for (uint32_t i = 0; i < Table.Count && Missing; ++i)
     {
-        const char *funcName = (const char *) (BaseAddress + names[i]);
+        const char *funcName = (const char *) (BaseAddress + Table.Names[i]);
 
         for (uint32_t j = 0; j < Count; ++j)
         {
             if (!Results[j] && StringEquals(funcName, Names[j]))
             {
-                Results[j] = BaseAddress + functions[ordinals[i]];
+                Results[j] = BaseAddress + Table.Functions[Table.Ordinals[i]];
                 Missing--;
                 break;
             }
