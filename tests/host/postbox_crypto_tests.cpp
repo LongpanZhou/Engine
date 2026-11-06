@@ -662,39 +662,39 @@ static void TestMacResponseCoverage()
     const uint64_t nonce64 = 0x77;
     uint8_t body[8] = {1,2,3,4,5,6,7,8};
     uint8_t body2[8] = {9,9,9,9,9,9,9,9};
+    uint8_t zeroHeader[pb::kHeaderBytes] = {};
 
     // status is covered
     uint8_t okTag[16], failTag[16];
     pb::MacResponseTag(okTag, keys, sessionId, seq, ack, status, nonce64, pb_read,
-                       body, sizeof(body));
+                       zeroHeader, body, sizeof(body));
     pb::MacResponseTag(failTag, keys, sessionId, seq, ack,
                        static_cast<int32_t>(0xC000'0005u), nonce64, pb_read,
-                       body, sizeof(body));
+                       zeroHeader, body, sizeof(body));
     CHECK(!pb::Mac128Equal(okTag, failTag));
 
     // ack is covered
     uint8_t ackTag[16];
     pb::MacResponseTag(ackTag, keys, sessionId, seq, ack + 1, status, nonce64, pb_read,
-                       body, sizeof(body));
+                       zeroHeader, body, sizeof(body));
     CHECK(!pb::Mac128Equal(okTag, ackTag));
 
     // pb_read and pb_nmi cover the body; pb_ping does not
     uint8_t readA[16], readB[16], nmiA[16], nmiB[16], pingA[16], pingB[16];
-    pb::MacResponseTag(readA, keys, sessionId, seq, ack, status, nonce64, pb_read, body, 8);
-    pb::MacResponseTag(readB, keys, sessionId, seq, ack, status, nonce64, pb_read, body2, 8);
+    pb::MacResponseTag(readA, keys, sessionId, seq, ack, status, nonce64, pb_read, zeroHeader, body, 8);
+    pb::MacResponseTag(readB, keys, sessionId, seq, ack, status, nonce64, pb_read, zeroHeader, body2, 8);
     CHECK(!pb::Mac128Equal(readA, readB));
 
-    pb::MacResponseTag(nmiA, keys, sessionId, seq, ack, status, nonce64, pb_nmi, body, 8);
-    pb::MacResponseTag(nmiB, keys, sessionId, seq, ack, status, nonce64, pb_nmi, body2, 8);
+    pb::MacResponseTag(nmiA, keys, sessionId, seq, ack, status, nonce64, pb_nmi, zeroHeader, body, 8);
+    pb::MacResponseTag(nmiB, keys, sessionId, seq, ack, status, nonce64, pb_nmi, zeroHeader, body2, 8);
     CHECK(!pb::Mac128Equal(nmiA, nmiB));
 
-    pb::MacResponseTag(pingA, keys, sessionId, seq, ack, status, nonce64, pb_ping, body, 8);
-    pb::MacResponseTag(pingB, keys, sessionId, seq, ack, status, nonce64, pb_ping, body2, 8);
+    pb::MacResponseTag(pingA, keys, sessionId, seq, ack, status, nonce64, pb_ping, zeroHeader, body, 8);
+    pb::MacResponseTag(pingB, keys, sessionId, seq, ack, status, nonce64, pb_ping, zeroHeader, body2, 8);
     CHECK(pb::Mac128Equal(pingA, pingB));
 
     // pb_nmi coverage must equal the manual composition with bodyLen 8
     uint8_t manual[16];
-    uint8_t zeroHeader[pb::kHeaderBytes] = {};
     pb::Mac128State m;
     pb::MacResponseInit(&m, keys, sessionId, seq, ack, status, nonce64, 8);
     pb::MacResponseHeader(&m, zeroHeader);

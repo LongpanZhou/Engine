@@ -98,7 +98,6 @@ using FnKeInitializeDpc = void (*)(PostboxDpc*, void (*)(void*, void*, void*, vo
 using FnKeSetCoalescableTimer = uint32_t (*)(PostboxTimer*, _LARGE_INTEGER, uint32_t, uint32_t, PostboxDpc*);
 using FnKeCancelTimer = uint8_t (*)(PostboxTimer*);
 using FnKeFlushQueuedDpcs = void (*)();
-using FnExQueueWorkItem = void (*)(PostboxWork*, int32_t);
 using FnPsLookupProcessByProcessId = int32_t (*)(void*, void**);
 using FnObDereferenceObject = void (*)(void*);
 using FnKeDelayExecutionThread = int32_t (*)(int32_t, uint8_t, _LARGE_INTEGER*);
@@ -126,16 +125,6 @@ using FnMmAllocateIndependentPages = void* (*)(size_t Size, uint32_t Arg2,
 using FnMmSetPageProtection = uint8_t (*)(void* Addr, size_t Size, uint32_t Protect);
 using FnMmFreeIndependentPages = void (*)(void* Addr, size_t Size);
 
-// MM_COPY_ADDRESS is a union of PVOID/PHYSICAL_ADDRESS; 8 bytes on x64.
-union PostboxCopyAddress
-{
-    void* VirtualAddress;
-    int64_t PhysicalAddress;
-};
-static_assert(sizeof(PostboxCopyAddress) == 8, "MM_COPY_ADDRESS ABI changed");
-
-using FnMmCopyMemory = int32_t (*)(void* Target, PostboxCopyAddress Source,
-                                   size_t Size, uint32_t Flags, size_t* Done);
 using FnMmCopyVirtualMemory = int32_t (*)(void* SourceProcess, void* SourceAddress,
                                           void* TargetProcess, void* TargetAddress,
                                           size_t Size, int32_t PreviousMode, size_t* Done);
@@ -183,7 +172,6 @@ static address g_KeEnterCriticalRegion_Raw = 0;
 static address g_KeLeaveCriticalRegion_Raw = 0;
 static address g_KeQueryInterruptTime_Raw = 0;
 
-static address g_MmCopyMemory = 0;
 static address g_MmCopyVirtualMemory_Raw = 0;
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
 // Thread-spoof path; POSTBOX_KEEP_THREAD_SPOOF builds only.
@@ -517,7 +505,6 @@ static address PostboxImport(uint32_t Rva)
 #define g_KeSetCoalescableTimer (PostboxImport(PostboxStatePtr->Imports.KeSetCoalescableTimer))
 #define g_KeCancelTimer (PostboxImport(PostboxStatePtr->Imports.KeCancelTimer))
 #define g_KeFlushQueuedDpcs (PostboxImport(PostboxStatePtr->Imports.KeFlushQueuedDpcs))
-#define g_ExQueueWorkItem (PostboxImport(PostboxStatePtr->Imports.ExQueueWorkItem))
 #define g_PsLookupProcessByProcessId (PostboxImport(PostboxStatePtr->Imports.PsLookupProcessByProcessId))
 #define g_ObDereferenceObject (PostboxImport(PostboxStatePtr->Imports.ObDereferenceObject))
 #define g_KeDelayExecutionThread (PostboxImport(PostboxStatePtr->Imports.KeDelayExecutionThread))
@@ -534,7 +521,6 @@ static address PostboxImport(uint32_t Rva)
 #define g_ObReferenceObjectByHandle (PostboxImport(PostboxStatePtr->Imports.ObReferenceObjectByHandle))
 #define g_PsCreateSystemThreadEvent (PostboxImport(PostboxStatePtr->Imports.PsCreateSystemThreadEvent))
 #define g_ZwCloseEvent (PostboxImport(PostboxStatePtr->Imports.ZwCloseEvent))
-#define g_ExEventObjectType (PostboxImport(PostboxStatePtr->Imports.ExEventObjectType))
 #define g_PsTerminateSystemThread (PostboxImport(PostboxStatePtr->Imports.PsTerminateSystemThread))
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
 #define g_PsCreateSystemThread (PostboxImport(PostboxStatePtr->Imports.PsCreateSystemThread))
@@ -543,8 +529,6 @@ static address PostboxImport(uint32_t Rva)
 #define g_MmAllocateIndependentPages (PostboxImport(PostboxStatePtr->Imports.MmAllocateIndependentPages))
 #define g_MmSetPageProtection (PostboxImport(PostboxStatePtr->Imports.MmSetPageProtection))
 #define g_MmFreeIndependentPages (PostboxImport(PostboxStatePtr->Imports.MmFreeIndependentPages))
-#define g_KeEnterCriticalRegion (PostboxImport(PostboxStatePtr->Imports.KeEnterCriticalRegion))
-#define g_KeLeaveCriticalRegion (PostboxImport(PostboxStatePtr->Imports.KeLeaveCriticalRegion))
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
 #define g_PsLookupThreadByThreadId (PostboxImport(PostboxStatePtr->Imports.PsLookupThreadByThreadId))
 #endif
@@ -638,25 +622,6 @@ static bool SetPageProtection(address Va, bool Write, bool Execute)
     invlpg(Va);
     return true;
 }
-
-#ifdef DEBUG
-// Debug-only self-test for the image-section protection pass: re-read the PTE
-// that SetPageProtection just wrote and require Present + the requested W/NX
-// bits. A wrong page/section merge (or a write that silently missed) fails here
-// before the image is used.
-static bool VerifyPageProtection(address Va, bool Write, bool Execute)
-{
-    uint64_t* Entry = nullptr;
-    if (!GetPteForVa(Va, Entry) || !Entry) return false;
-
-    const uint64_t Value = __atomic_load_n(Entry, __ATOMIC_ACQUIRE);
-    if (!(Value & 1)) return false;                     // present
-    if (((Value & 2) != 0) != Write) return false;      // RW bit
-    const bool Nx = ((Value >> 63) & 1) != 0;
-    if (Nx == Execute) return false;                    // X => NX clear
-    return true;
-}
-#endif
 
 struct PostboxTlbRange
 {
@@ -4941,15 +4906,6 @@ static bool PostboxSelfTestBytesZero(const void* Data, size_t Size)
     return true;
 }
 
-static bool PostboxSelfTestBytesEqual(const void* A, const void* B, size_t Size)
-{
-    const uint8_t* a = (const uint8_t*) A;
-    const uint8_t* b = (const uint8_t*) B;
-    for (size_t i = 0; i < Size; ++i)
-        if (a[i] != b[i]) return false;
-    return true;
-}
-
 bool VerifyPostboxStateWipe()
 {
     if (!PostboxStatePtr)
@@ -5091,7 +5047,7 @@ bool VerifyPostboxRequestAuth()
     for (uint32_t i = 0; i < sizeof(Body); ++i)
         OpenedBody[i] = Body[i];
     if (!pb::OpenRequestBody(OpenedBody, sizeof(OpenedBody), Keys, SessionId, Nonce) ||
-        !PostboxSelfTestBytesEqual(OpenedBody, PlainBody, sizeof(Body)))
+        !BytesEqual(OpenedBody, PlainBody, sizeof(Body)))
     {
         print(ERROR("VerifyPostboxRequestAuth: body open mismatch"));
         Ok = false;
@@ -5202,7 +5158,7 @@ bool VerifyPostboxRespondTag()
     uint8_t Body[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 
     // PostboxRespond publishes Seq/Ack/Status/Nonce/Mac/SessionId; the tag is
-    // MacResponseTag over (Seq, Seq, Status, Nonce, RequestOp, Body).
+    // MacResponseTag over (Seq, Seq, Status, Nonce, RequestOp, Header, Body).
     PostboxHeader Response{};
     pb::HeaderSetSeq((uint8_t*) &Response, Seq);
     pb::HeaderSetAck((uint8_t*) &Response, Seq);
@@ -5212,7 +5168,7 @@ bool VerifyPostboxRespondTag()
 
     uint8_t Tag[16];
     pb::MacResponseTag(Tag, Keys, SessionId, Seq, Seq, Status, Nonce, RequestOp,
-                       Body, sizeof(Body));
+                       reinterpret_cast<const uint8_t*>(&Response), Body, sizeof(Body));
     pb::HeaderSetMac((uint8_t*) &Response, Tag);
 
     // Client-side verification recomputes from the published header fields.
@@ -5222,7 +5178,8 @@ bool VerifyPostboxRespondTag()
                        pb::HeaderAck((const uint8_t*) &Response),
                        pb::HeaderStatus((const uint8_t*) &Response),
                        pb::HeaderNonce64((const uint8_t*) &Response),
-                       RequestOp, Body, sizeof(Body));
+                       RequestOp, reinterpret_cast<const uint8_t*>(&Response),
+                       Body, sizeof(Body));
     if (!pb::Mac128Equal(Tag, Client))
     {
         print(ERROR("VerifyPostboxRespondTag: response tag does not verify"));
@@ -5237,14 +5194,16 @@ bool VerifyPostboxRespondTag()
     // Status, Ack and the body are covered.
     uint8_t Check[16];
     pb::MacResponseTag(Check, Keys, SessionId, Seq, Seq, (int32_t) 0xC0000005,
-                       Nonce, RequestOp, Body, sizeof(Body));
+                       Nonce, RequestOp, reinterpret_cast<const uint8_t*>(&Response),
+                       Body, sizeof(Body));
     if (pb::Mac128Equal(Check, Tag))
     {
         print(ERROR("VerifyPostboxRespondTag: status not covered"));
         Ok = false;
     }
     pb::MacResponseTag(Check, Keys, SessionId, Seq, Seq + 1, Status, Nonce,
-                       RequestOp, Body, sizeof(Body));
+                       RequestOp, reinterpret_cast<const uint8_t*>(&Response),
+                       Body, sizeof(Body));
     if (pb::Mac128Equal(Check, Tag))
     {
         print(ERROR("VerifyPostboxRespondTag: ack not covered"));
@@ -5255,7 +5214,8 @@ bool VerifyPostboxRespondTag()
         Tampered[i] = Body[i];
     Tampered[0] ^= 0x01;
     pb::MacResponseTag(Check, Keys, SessionId, Seq, Seq, Status, Nonce, RequestOp,
-                       Tampered, sizeof(Tampered));
+                       reinterpret_cast<const uint8_t*>(&Response), Tampered,
+                       sizeof(Tampered));
     if (pb::Mac128Equal(Check, Tag))
     {
         print(ERROR("VerifyPostboxRespondTag: body not covered"));

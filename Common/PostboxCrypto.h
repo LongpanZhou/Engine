@@ -698,18 +698,6 @@ inline void MacResponseTag(uint8_t tag[16], const PostboxKeys& keys,
     Mac128Final(&s, tag);
 }
 
-// Test compatibility: callers that do not model the sealed control block get a
-// zero header. Production always uses the overload above.
-inline void MacResponseTag(uint8_t tag[16], const PostboxKeys& keys,
-                           uint64_t sessionId, uint32_t seq, uint32_t ack,
-                           int32_t status, uint64_t nonce64, uint32_t requestOp,
-                           const void* body, uint32_t bodyLen)
-{
-    uint8_t zero[kHeaderBytes] = {};
-    MacResponseTag(tag, keys, sessionId, seq, ack, status, nonce64, requestOp,
-                   zero, body, bodyLen);
-}
-
 // ---------------------------------------------------------------------------
 // Seal / open helpers (ChaCha20 is symmetric, so open == seal)
 // ---------------------------------------------------------------------------

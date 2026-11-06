@@ -146,9 +146,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     WipeConfigKey();
 
     pb::PostboxKeys Keys{};
-    bool KeysReady = false;
     pb::DerivePostboxKeys(&Keys, Master);   // wipes Master
-    KeysReady = true;
 
     PostboxJobBatch Batch{};
     uint8_t Chunk[PostboxJobChunkBytes] = {};
@@ -156,11 +154,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     auto Fail = [&](uint32_t Code) -> bool
     {
         PostboxStartFailure = Code;
-        if (KeysReady)
-        {
-            PostboxWipe(&Keys, sizeof(Keys));
-            KeysReady = false;
-        }
+        PostboxWipe(&Keys, sizeof(Keys));
         PostboxWipe(Master, sizeof(Master));
         PostboxWipe(Chunk, sizeof(Chunk));
         PostboxWipe(&Batch, sizeof(Batch));

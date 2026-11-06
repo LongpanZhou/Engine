@@ -23,7 +23,6 @@
 // No external framework: micro harness of CHECK() counters.
 // ---------------------------------------------------------------------------
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -132,13 +131,6 @@ extern "C" {
     static PVOID KfHeapAlloc(SIZE_T Size)
     {
         return reinterpret_cast<PVOID>(g_Heap.Alloc(Size));
-    }
-    static PVOID KfHeapAllocData(SIZE_T Size, PVOID Data)
-    {
-        const uint64_t Base = g_Heap.Alloc(Size);
-        if (Data && Size)
-            std::memcpy(g_Heap.Translate(Base, Size), Data, Size);
-        return reinterpret_cast<PVOID>(Base);
     }
     static void KfHeapFree(PVOID Addr)
     {

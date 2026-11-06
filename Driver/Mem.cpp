@@ -866,6 +866,7 @@ bool MapPhysicalToVirtual(address PhysicalAddress, T &&Callback, pagesize PageSi
     return false;
 }
 
+#ifdef DEBUG
 // Verifies the PTE_BASE extracted by GetPteBase() against the kernel itself: the exported MM routines
 // are ground truth, and the self-map walk must agree with them on each sample
 static bool SelfMapAgrees(address PteBase, address Va, address Physical, cr3 Cr3)
@@ -1095,3 +1096,4 @@ bool VerifyMemory()
     else print(OK("VerifyMemory: all checks passed (VA->PA, PA->VA, validity, virtual/physical read, physical write, copy)"));
     return Failures == 0;
 }
+#endif
