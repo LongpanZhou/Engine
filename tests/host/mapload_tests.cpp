@@ -211,8 +211,8 @@ static void Report(bool ok, const char* file, unsigned line, const char* expr)
 // Minimal 64-bit PE: 64-byte DOS header at 0, NT headers at 0x40, one
 // ".text" section header; SizeOfImage 0x2000. DataDirectories returned via
 // the two input RVA/Size pairs.
-static std::vector<uint8_t> BuildMiniPe(DWORD RelocRva, DWORD RelocSize,
-                                        DWORD ImportRva, DWORD ImportSize)
+static std::vector<uint8_t> BuildMiniPe(DWORD RelocRva = 0, DWORD RelocSize = 0,
+                                        DWORD ImportRva = 0, DWORD ImportSize = 0)
 {
     std::vector<uint8_t> image(0x2000, 0);
 
@@ -261,7 +261,7 @@ static void TestApplyRelocs()
 {
     // valid DIR64 + ABSOLUTE block: the DIR64 target is patched by deltaBase,
     // the ABSOLUTE entry is skipped, and the probe carries the first patch.
-    std::vector<uint8_t> image = BuildMiniPe(0x1800, 16, 0, 0);
+    std::vector<uint8_t> image = BuildMiniPe(0x1800, 16);
     const uint64_t deltaBase = 0x4000'0000ull;
 
     auto* rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
@@ -296,27 +296,27 @@ static void TestApplyRelocs()
 
 static void TestApplyRelocsRejects()
 {
-    auto image = BuildMiniPe(0, 16, 0, 0);
+    auto image = BuildMiniPe(0, 16);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0, 16};
     CHECK(!mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
     // directory range outside the image: {0x1FF8, 16} ends at 0x2008 > 0x2000,
     // rejected by the RangeInImage guard before any block is read
-    image = BuildMiniPe(0, 0, 0, 0);
+    image = BuildMiniPe();
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1FF8, 16};
     CHECK(!mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
     // malformed block: a zero-filled block has SizeOfBlock == 0, rejected by
     // the per-block sanity check
-    image = BuildMiniPe(0x1F00, 16, 0, 0);
+    image = BuildMiniPe(0x1F00, 16);
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1F00, 16};
     CHECK(!mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
     // block claiming more bytes than the directory grants -> malformed
-    image = BuildMiniPe(0x1800, 16, 0, 0);
+    image = BuildMiniPe(0x1800, 16);
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     auto* rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
@@ -326,7 +326,7 @@ static void TestApplyRelocsRejects()
 
     // unsupported relocation type -> reject (type 6 = IMAGE_REL_BASED_SECTION;
     // some SDK headers omit it, so aim for a type that never ships on x64)
-    image = BuildMiniPe(0x1800, 16, 0, 0);
+    image = BuildMiniPe(0x1800, 16);
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
@@ -340,7 +340,7 @@ static void TestApplyRelocsRejects()
     // DIR64 *target* outside the image: the target is the block's VirtualAddress
     // plus the 12-bit offset, so the block VA itself must sit at the top of the
     // image (target = 0x1F00 + 0x0F9 = 0x1FF9; 8 bytes needed, 7 remain).
-    image = BuildMiniPe(0x1F00, 16, 0, 0);
+    image = BuildMiniPe(0x1F00, 16);
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1F00, 16};
     rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1F00);
@@ -355,12 +355,12 @@ static void TestApplyRelocsEmptyDirectory()
 {
     // A nonzero RVA with Size 0 short-circuits to "no relocations" (true), and
     // a fully empty directory {0,0} is the normal no-reloc case.
-    auto image = BuildMiniPe(0x1800, 0, 0, 0);
+    auto image = BuildMiniPe(0x1800, 0);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 0};
     CHECK(mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
 
-    image = BuildMiniPe(0, 0, 0, 0);
+    image = BuildMiniPe();
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0, 0};
     CHECK(mapload::mapper::ApplyRelocs(image.data(), 0x2000, 0x1000, nullptr));
@@ -370,7 +370,7 @@ static void TestApplyRelocsHighlow()
 {
     // HIGHLOW (type 3) is unexpected on x64 but still applied: the low 32 bits
     // get the delta and the rest of the image is untouched.
-    auto image = BuildMiniPe(0x1800, 16, 0, 0);
+    auto image = BuildMiniPe(0x1800, 16);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     auto* rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
@@ -384,7 +384,7 @@ static void TestApplyRelocsHighlow()
     CHECK(*reinterpret_cast<uint32_t*>(image.data() + 0x1020) == 0x11224344u);
 
     // HIGHLOW target outside the image: block VA 0x1FFE + 4 bytes > 0x2000
-    image = BuildMiniPe(0x1800, 16, 0, 0);
+    image = BuildMiniPe(0x1800, 16);
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x1800, 16};
     rel = reinterpret_cast<IMAGE_BASE_RELOCATION*>(image.data() + 0x1800);
@@ -433,7 +433,7 @@ static void AddNtImport(std::vector<uint8_t>& image, uint32_t dirRva)
 
 static void TestResolveImportsOk()
 {
-    std::vector<uint8_t> image = BuildMiniPe(0, 0, 0, 0);
+    std::vector<uint8_t> image = BuildMiniPe();
     AddNtImport(image, 0x1700);            // publishes dir = {0x1700, 0x28}
 
     CHECK(mapload::mapper::ResolveImports(image.data(), static_cast<DWORD>(image.size())));
@@ -456,7 +456,7 @@ static void TestResolveImportsRejects()
     // descriptor chain whose module name slot holds zeros: the empty name fails
     // the ntoskrnl-only _stricmp check (there is no explicit blank-name test in
     // the product; the empty string simply does not equal "ntoskrnl.exe")
-    auto image = BuildMiniPe(0, 0, 0, 0);
+    auto image = BuildMiniPe();
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {0x1700, sizeof(IMAGE_IMPORT_DESCRIPTOR)};
@@ -468,7 +468,7 @@ static void TestResolveImportsRejects()
     CHECK(!mapload::mapper::ResolveImports(image.data(), static_cast<DWORD>(image.size())));
 
     // non-ntoskrnl import -> reject (the mapload contract is ntoskrnl-only)
-    image = BuildMiniPe(0, 0, 0, 0);
+    image = BuildMiniPe();
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {0x1700, sizeof(IMAGE_IMPORT_DESCRIPTOR)};
@@ -485,7 +485,7 @@ static void TestResolveImportsRejects()
     CHECK(!mapload::mapper::ResolveImports(image.data(), static_cast<DWORD>(image.size())));
 
     // no-import image resolves trivially ("imports: none declared")
-    image = BuildMiniPe(0, 0, 0, 0);
+    image = BuildMiniPe();
     nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = {0, 0};
     CHECK(mapload::mapper::ResolveImports(image.data(), static_cast<DWORD>(image.size())));
@@ -506,7 +506,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // directory too small for one descriptor
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         ntOf(image)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
             {0x1700, 8};
         CHECK(!mapload::mapper::ResolveImports(image.data(), size));
@@ -514,7 +514,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // module-name RVA outside the image (NameInImage rejects at >= imageSize)
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         AddNtImport(image, 0x1700);
         impOf(image)->Name = 0x2000;
         CHECK(!mapload::mapper::ResolveImports(image.data(), size));
@@ -522,7 +522,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // ordinal import is not supported
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         AddNtImport(image, 0x1700);
         iltOf(image)->u1.Ordinal = IMAGE_ORDINAL_FLAG64 | 5;
         CHECK(!mapload::mapper::ResolveImports(image.data(), size));
@@ -530,7 +530,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // by-name RVA outside the image
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         AddNtImport(image, 0x1700);
         iltOf(image)->u1.AddressOfData = 0x1FFF;
         CHECK(!mapload::mapper::ResolveImports(image.data(), size));
@@ -538,7 +538,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // FirstThunk == 0 with a valid name/ILT is invalid
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         AddNtImport(image, 0x1700);
         impOf(image)->FirstThunk = 0;
         CHECK(!mapload::mapper::ResolveImports(image.data(), size));
@@ -546,7 +546,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // descriptor table outside the image
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         ntOf(image)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
             {0x1FF0, 0x20};
         CHECK(!mapload::mapper::ResolveImports(image.data(), size));
@@ -554,7 +554,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // 256 valid descriptors with no terminator -> fail closed instead of looping
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         auto* nt = ntOf(image);
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = {0x600, 0x1400};
         memcpy(image.data() + 0x1A00, "ntoskrnl.exe", 13);
@@ -576,7 +576,7 @@ static void TestResolveImportsRejectsExpanded()
 
     // module name is matched case-insensitively (_stricmp)
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         AddNtImport(image, 0x1700);
         memcpy(image.data() + 0x1740, "NTOSKRNL.EXE", 13);
         CHECK(mapload::mapper::ResolveImports(image.data(), size));
@@ -585,7 +585,7 @@ static void TestResolveImportsRejectsExpanded()
     // documented asymmetry: RVA 0 with a nonzero Size is "none declared" here
     // (ApplyRelocs rejects the same shape), and {0,0} is the normal no-import case
     {
-        auto image = BuildMiniPe(0, 0, 0, 0);
+        auto image = BuildMiniPe();
         ntOf(image)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
             {0, 0x28};
         CHECK(mapload::mapper::ResolveImports(image.data(), size));
@@ -602,7 +602,7 @@ static void TestStripImportMetadataOftZero()
     // walks OFT, so the hint/name string survives. The IAT still must survive
     // and the module name/descriptor are still wiped. This pins the documented
     // limitation (the by-name metadata is not stripped in this shape).
-    auto image = BuildMiniPe(0, 0, 0, 0);
+    auto image = BuildMiniPe();
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(image.data() + 0x40);
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
         {0x1700, sizeof(IMAGE_IMPORT_DESCRIPTOR) * 2};
@@ -634,7 +634,7 @@ static void TestStripImportMetadataOftZero()
 
 static void TestStripImportMetadata()
 {
-    std::vector<uint8_t> image = BuildMiniPe(0, 0, 0, 0);
+    std::vector<uint8_t> image = BuildMiniPe();
     AddNtImport(image, 0x1700);
     CHECK(mapload::mapper::ResolveImports(image.data(), static_cast<DWORD>(image.size())));
 
