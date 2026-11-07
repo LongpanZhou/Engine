@@ -136,6 +136,9 @@ using FnPsCreateSystemThread = int32_t (*)(void** ThreadHandle, uint32_t Desired
 using FnZwClose = int32_t (*)(void* Handle);
 #endif
 
+// Raw resolver slots. The inline profile never resolves or stores these; it is
+// a zero-Windows-call path and uses the in-house KPCR/CR3 helpers below.
+#ifndef POSTBOX_INLINE
 static address g_KeInitializeTimerEx_Raw = 0;
 static address g_KeInitializeDpc_Raw = 0;
 static address g_KeSetCoalescableTimer_Raw = 0;
@@ -173,6 +176,7 @@ static address g_MmCopyVirtualMemory_Raw = 0;
 static address g_PsCreateSystemThread_Raw = 0;
 static address g_ZwClose_Raw = 0;
 #endif
+#endif // POSTBOX_INLINE
 
 static volatile long PostboxRunning = 0;
 // Cleared by the assembly worker wrapper after PostboxWorkRoutine returns, so
@@ -181,8 +185,8 @@ extern "C" volatile long PostboxInFlight = 0;
 // Set by PostboxStartReaper when the worker's terminal path must free the state
 // page/image. The assembly epilogue consumes it after the worker routine returns.
 extern "C" volatile long PostboxTeardownPending = 0;
-static volatile long PostboxTeardown = 0;
-static volatile long PostboxReaperStarted = 0;
+[[maybe_unused]] static volatile long PostboxTeardown = 0;
+[[maybe_unused]] static volatile long PostboxReaperStarted = 0;
 
 // The reaper stub is assembly in PostboxReaper.S. It runs as a system thread,
 // waits for the work routine to return, frees the state page, then tail-jumps to
@@ -455,21 +459,29 @@ static_assert(sizeof(PostboxState) <= 0x800, "PostboxState overlaps the fake NMI
 static_assert(offsetof(PostboxState, E3) == 0x308, "E3 result offset changed");
 #endif
 
-// The KFWk context is the second page of the same independent allocation.
+// The KFWk context is the second page of the same independent allocation. The
+// inline E6 profile has no second page: state/stage/shadow are loader-reserved
+// partitions, so PostboxCtx stays null and every inline consumer reads the
+// state fields directly.
 static constexpr uint32_t PostboxCtxOffset = 0x1000;
 static PostboxWorkContext* PostboxCtx(const PostboxState* S)
 {
+#ifdef POSTBOX_INLINE
+    (void) S;
+    return nullptr;
+#else
     if (!S) return nullptr;
     const void* Raw = (const uint8_t*) (uintptr_t) S + PostboxCtxOffset;
     return (PostboxWorkContext*) __builtin_assume_aligned(Raw, 8);
+#endif
 }
 static_assert(PostboxCtxOffset >= sizeof(PostboxState), "state/context overlap");
 
 // External linkage: PostboxReaper.S loads this directly on the worker's
 // terminal path.
 extern "C" PostboxState* PostboxStatePtr = nullptr;
-static uint32_t PostboxPollRefs = 0;
-static bool PostboxPollTeardown = false;
+[[maybe_unused]] static uint32_t PostboxPollRefs = 0;
+[[maybe_unused]] static bool PostboxPollTeardown = false;
 
 // Mem.cpp calls this on every lookup. Before the state page exists it returns
 // null, so the transient static cache is used; after PostboxStart it returns the
@@ -485,11 +497,16 @@ PostboxMemCaches* PostboxGetMemCaches()
 static uint64_t PostboxImportBase(const PostboxState* S)
 {
     if (!S) return 0;
+#ifdef POSTBOX_INLINE
+    return S->ImportBase;
+#else
     const PostboxWorkContext* Ctx = PostboxCtx(S);
     if (Ctx && Ctx->ImportBase) return Ctx->ImportBase;
     return S->ImportBase;
+#endif
 }
 
+#ifndef POSTBOX_INLINE
 static uint32_t PostboxRva(address Fn)
 {
     const uint64_t Nt = PostboxImportBase(PostboxStatePtr);
@@ -497,6 +514,7 @@ static uint32_t PostboxRva(address Fn)
     return (Nt && Value >= Nt && Value - Nt <= 0xFFFFFFFFull)
                ? (uint32_t) (Value - Nt) : 0;
 }
+#endif
 
 // Teardown paths exchange PostboxStatePtr to null before they call the saved
 // helpers, so they resolve the RVA against the state/Ctx they already own.
@@ -553,14 +571,21 @@ extern "C" void PostboxThreadLoop();
 #endif
 #endif
 
+#ifndef POSTBOX_INLINE
 // Defined with the other call-site wrappers below; declared here because the
 // test-only NMI probe runs before their definitions.
 static void PostboxFreePool(void* Base);
 static int32_t PostboxDelayExecutionThread(int32_t WaitMode, uint8_t Alertable,
                                            _LARGE_INTEGER* Interval);
+#endif
 
 constexpr uint32_t StageBytes = PostboxDataMax;
 constexpr uint32_t StageAllocBytes = (StageBytes + 0xFFFu) & ~0xFFFu;
+// E6 loader-reserved tail of the image block: State | Stage | Shadow.
+constexpr uint64_t StateBytes = 0x1000;
+constexpr uint64_t ShadowBytes = 0x10000;
+static_assert(sizeof(PostboxState) <= StateBytes,
+              "PostboxState no longer fits its loader partition");
 static uint32_t PostboxPeriodMs = 4;
 static uint32_t PostboxIdleMs = 0;
 static uint32_t PostboxDeadTicks = 0;
@@ -583,7 +608,9 @@ uint32_t PostboxNmiStorm(uint32_t Count);
 // pool base after the loader applies relocations, so this is the mapped image base.
 extern "C" _IMAGE_DOS_HEADER __ImageBase;
 
+#ifndef POSTBOX_INLINE
 static bool PostboxResolve(address* IpiGenericCallOut = nullptr);
+#endif
 
 // Self-map entry for a VA. The kernel's PTE_BASE maps the page tables, so this
 // is a direct kernel VA write with no physical alias and no user-half supervisor
@@ -1701,7 +1728,7 @@ static bool PostboxNtExactEntry(address Nt, uint64_t NtSize, uint64_t Address)
 // UMS frame onto the thread InitialStack, sets RSP to InitialStack-0x110,
 // restores RCX from [context], and jumps to [context+0x38]. That bypasses KCFG
 // for the mapped target; the StartRoutine itself is the exact nt entry.
-static uint64_t PostboxNmiFindUmsRestore(address Nt, uint64_t NtSize)
+[[maybe_unused]] static uint64_t PostboxNmiFindUmsRestore(address Nt, uint64_t NtSize)
 {
     static const uint8_t Pattern[] = {
         0xFA, 0x65, 0x48, 0x8B, 0x14, 0x25, 0x88, 0x01, 0x00, 0x00,
@@ -1736,7 +1763,7 @@ static uint64_t PostboxNmiFindUmsRestore(address Nt, uint64_t NtSize)
 // between MmFreeIndependentPages and PsTerminateSystemThread: MmFree returns
 // to the thunk with RSP 0 mod 16, the thunk pops PsTerminate with RSP 8 mod 16.
 // A one-byte function has no prologue/unwind state to disturb that frame.
-static uint64_t PostboxNmiFindRetThunk(address Nt, uint64_t NtSize)
+[[maybe_unused]] static uint64_t PostboxNmiFindRetThunk(address Nt, uint64_t NtSize)
 {
     uint32_t Count = 0;
     const PostboxRuntimeFunction* const Entries =
@@ -1758,7 +1785,7 @@ static uint64_t PostboxNmiFindRetThunk(address Nt, uint64_t NtSize)
 // so the event terminal chain enters the skip thunk with RSP = terminal-0x20;
 // the add steps over the 0x28-byte shadow frame, then ret pops the exact-entry
 // ret thunk and PsTerminateSystemThread with 8-mod-16 alignment at each entry.
-static uint64_t PostboxNmiFindSkipThunk(address Nt, uint64_t NtSize)
+[[maybe_unused]] static uint64_t PostboxNmiFindSkipThunk(address Nt, uint64_t NtSize)
 {
     uint32_t Count = 0;
     const PostboxRuntimeFunction* const Entries =
@@ -2165,9 +2192,14 @@ static bool PostboxNmiSanitizeInit(PostboxState* S, uint64_t ImageBase, uint64_t
 #endif
 }
 
-static void PostboxNmiSanitizeStop(PostboxState* S)
+[[maybe_unused]] static void PostboxNmiSanitizeStop(PostboxState* S)
 {
     if (!S || !S->NmiSanitize.Ready) return;
+#ifdef POSTBOX_INLINE
+    // The inline profile never registers a callback; wipe-only, no wait call.
+    __builtin_memset(&S->NmiSanitize, 0, sizeof(S->NmiSanitize));
+    return;
+#else
 
     // The monitor/refresh now run on the mailbox worker, which is the caller of
     // this routine. Clear Active first so no further monitor step registers a
@@ -2192,6 +2224,7 @@ static void PostboxNmiSanitizeStop(PostboxState* S)
     S->NmiSanitize.Handle = 0;
     S->NmiSanitize.Active = 0;
     __builtin_memset(&S->NmiSanitize, 0, sizeof(S->NmiSanitize));
+#endif // POSTBOX_INLINE
 }
 #endif
 
@@ -2238,7 +2271,10 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout, bool FlushAllC
     MemSetPreStartNtoskrnl(L.NtoskrnlBase);
 
     // Resolve KeIpiGenericCall only when a global flush is requested. Keep it in
-    // a local, not .data, so the image has no routine pointer there.
+    // a local, not .data, so the image has no routine pointer there. The inline
+    // profile never installs the legacy import table; its entry path is
+    // verify-only and never requests a global flush.
+#ifndef POSTBOX_INLINE
     address IpiGenericCall = 0;
     if (!VerifyOnly || FlushAllCpus)
     {
@@ -2250,6 +2286,9 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout, bool FlushAllC
             return false;
         }
     }
+#else
+    address IpiGenericCall = 0;
+#endif
 
     const address ImageBase = address((uint64_t) (uintptr_t) &__ImageBase);
     if ((uint64_t) ImageBase != L.ImageBase || (L.ImageBase & 0xFFF) != 0)
@@ -2372,6 +2411,7 @@ bool ProtectImageSections(const PostboxConfig* Config)
 
 static void PostboxPoll();
 
+#ifndef POSTBOX_INLINE
 static bool PostboxResolved = false;
 
 static bool PostboxResolve(address* IpiGenericCallOut)
@@ -2525,6 +2565,7 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     PostboxResolved = true;
     return true;
 }
+#endif // POSTBOX_INLINE
 
 // Both directions use MmCopyVirtualMemory against the cached client EPROCESS:
 // read = client user VA -> kernel stage, write = kernel stage -> client user VA.
@@ -2609,6 +2650,7 @@ static R PostboxSpoofInvoke(uint64_t Target, Args... args)
         return PostboxSpoofResult<R>(PostboxSpoofCall7(Target, PostboxSpoofArg(args)...));
 }
 
+#ifndef POSTBOX_INLINE
 static int32_t PostboxMmCopyVirtualMemorySpoof(
     void* SourceProcess, void* SourceAddress, void* TargetProcess, void* TargetAddress,
     size_t Size, int32_t PreviousMode, size_t* Done)
@@ -2620,7 +2662,9 @@ static int32_t PostboxMmCopyVirtualMemorySpoof(
         SourceProcess, SourceAddress, TargetProcess, TargetAddress, Size, PreviousMode, Done);
 }
 #endif
+#endif
 
+#ifndef POSTBOX_INLINE
 // Spoofed wrappers for the worker/DPC/reaper calls. In a non-STACK_SPOOF build
 // these are direct calls; in the test build the target sees an nt gadget as its
 // return address, so a stack walk inside the API has no mapped return address.
@@ -2886,6 +2930,7 @@ static void* PostboxGetCurrentProcess()
 #endif
     return ((FnPsGetCurrentProcess) g_PsGetCurrentProcess)();
 }
+#endif // POSTBOX_INLINE
 
 static bool PostboxCopy(void* MailboxProcess, address UserVa, void* Buffer,
                         size_t Size, bool Write)
@@ -2895,6 +2940,26 @@ static bool PostboxCopy(void* MailboxProcess, address UserVa, void* Buffer,
         Size > PostboxUserLimit - (uint64_t) UserVa)
         return false;
 
+#ifdef POSTBOX_INLINE
+    // Zero-Windows-call copy through the in-house CR3 walker. The kernel stage
+    // is supervisor memory in the shared kernel half, so both sides use the
+    // target process CR3. MailboxProcess is the manual-walk EPROCESS and holds
+    // no object reference.
+    void* Process = MailboxProcess;
+    if (!Process && PostboxStatePtr) Process = PostboxStatePtr->Process;
+    if (!Process) return false;
+    const _KPROCESS* KProcess = (const _KPROCESS*) Process;
+    uint64_t Cr3Value = KProcess->UserDirectoryTableBase;
+    if (!Cr3Value) Cr3Value = KProcess->DirectoryTableBase;
+    if (!Cr3Value) return false;
+
+    const cr3 TargetCr3{Cr3Value};
+    const address Stage = address((uint64_t) (uintptr_t) Buffer);
+    const address User = address((uint64_t) UserVa);
+    if (Write)
+        return CopyVirtualMemory(Stage, TargetCr3, User, TargetCr3, (uint32_t) Size);
+    return CopyVirtualMemory(User, TargetCr3, Stage, TargetCr3, (uint32_t) Size);
+#else
     size_t Done = 0;
     int32_t Status;
     if (!Write)
@@ -2929,6 +2994,7 @@ static bool PostboxCopy(void* MailboxProcess, address UserVa, void* Buffer,
 #endif
     }
     return Status >= 0 && Done == Size;
+#endif // POSTBOX_INLINE
 }
 
 // Intra-image copy call through the generic trampoline. The mapped PostboxCopy
@@ -3035,11 +3101,14 @@ static bool PostboxStackProbeRun(void* MailboxProcess, address DataVa,
 }
 #endif
 
-// Cancels the timer and quiesces DPCs. Safe at PASSIVE, including from the work
-// routine itself (a work item is not a DPC, so flushing DPCs cannot wait on this thread).
+// Stops the persistent poll. The inline profile has no timer/DPC/worker to
+// quiesce: clearing Running is enough and the loop returns to the loader.
 static void PostboxCancel()
 {
     __atomic_store_n(&PostboxRunning, 0, __ATOMIC_RELEASE);
+#ifdef POSTBOX_INLINE
+    return;
+#else
 #ifndef POSTBOX_EVENT_START
     // Fallback timer/DPC path: cancel the armed one-shot and flush queued DPCs.
     PostboxCancelTimer(&PostboxCtx(PostboxStatePtr)->Timer);
@@ -3052,8 +3121,10 @@ static void PostboxCancel()
     // PASSIVE-only: callers are the work routine and PostboxStop.
     PostboxNmiUninstall();
 #endif
+#endif // POSTBOX_INLINE
 }
 
+#ifndef POSTBOX_INLINE
 // Re-arms the timer. PASSIVE_LEVEL only (PostboxStart and the work routine).
 // Returns false when the timer was not armed (running clear or
 // KeSetCoalescableTimer returned a failure); PostboxStart treats that as a
@@ -3082,10 +3153,22 @@ static bool PostboxArm(uint32_t PeriodMs, uint32_t ToleranceMs)
     return PostboxSetCoalescableTimer(
         &Ctx->Timer, Due, Period, ToleranceMs, &Ctx->Dpc) == 0;
 }
+#endif // POSTBOX_INLINE
 
-// Slow the timer after a run of idle polls. Also called on a failed lookup/header read.
+// Slow the poll after a run of idle header reads. The inline loop reads
+// PostboxPeriodMs directly; the legacy profile re-arms the one-shot timer.
 static void PostboxIdleTick()
 {
+#ifdef POSTBOX_INLINE
+    // Same 4 ms -> 1 s backoff as the product path, without a timer call.
+    if (PostboxPeriodMs >= 1000) return;
+    PostboxIdleMs += PostboxPeriodMs;
+    if (PostboxIdleMs >= 1000)
+    {
+        PostboxPeriodMs = 1000;
+        PostboxIdleMs = 0;
+    }
+#else
     if (PostboxStatePtr)
     {
         const PostboxWorkContext* Ctx = PostboxCtx(PostboxStatePtr);
@@ -3116,6 +3199,7 @@ static void PostboxIdleTick()
         PostboxPeriodMs = 1000;
         (void) PostboxArm(1000, 50);
     }
+#endif // POSTBOX_INLINE
 }
 
 // The state page holds the derived key schedule masked. Unmask only for the
@@ -3205,11 +3289,18 @@ static void PostboxWipe(void* Data, size_t Size)
     while (Size--) *p++ = 0;
 }
 
-// Wipes and releases the separate NX stage. Safe to call more than once; the pointer
-// is cleared so a later stop/watchdog path cannot double-free.
+// Wipes the NX stage. In the inline E6 profile the stage is a loader-owned
+// partition of the image block; wipe it only, never free it.
 static void PostboxFreeStage()
 {
     if (!PostboxStatePtr) return;
+#ifdef POSTBOX_INLINE
+    uint8_t* Stage = PostboxStatePtr->Stage;
+    if (!Stage) return;
+    PostboxWipe(Stage, StageAllocBytes);
+    PostboxStatePtr->Stage = nullptr;
+    PostboxStatePtr->StageIndependent = false;
+#else
     PostboxWorkContext* Ctx = PostboxCtx(PostboxStatePtr);
     uint8_t* Stage = Ctx ? Ctx->Stage : PostboxStatePtr->Stage;
     const bool Independent = Ctx ? (Ctx->StageIndependent != 0)
@@ -3227,6 +3318,7 @@ static void PostboxFreeStage()
     }
     PostboxStatePtr->Stage = nullptr;
     PostboxStatePtr->StageIndependent = false;
+#endif
 }
 
 // Wipes the live config/keys/pointers but leaves the state page resident: the
@@ -3248,6 +3340,10 @@ static void PostboxFreeShadow()
 static void PostboxFreeState()
 {
     if (!PostboxStatePtr) return;
+#ifdef POSTBOX_INLINE
+    // Loader-owned partitions: wipe the stage and the live state, never free.
+    PostboxFreeStage();
+#else
     // Do NOT free the stack-spoof shadow here. The watchdog and pb_stop callers
     // run INSIDE PostboxPollSpoof; freeing the shadow (or zeroing its return
     // trampoline) under the active spoof frame makes the worker's epilogue jump
@@ -3259,6 +3355,7 @@ static void PostboxFreeState()
     // turn that late DPC into a RIP=0 call. Keep the objects valid through the
     // reaper's 500 ms grace period; the reaper wipes the whole state page only
     // after it has quiesced. The WORK_QUEUE_ITEM is likewise left alone.
+#endif // POSTBOX_INLINE
 
     pb::WipePostboxKeys(&PostboxStatePtr->Keys);
     PostboxWipe(&PostboxStatePtr->Cfg, sizeof(PostboxConfig));
@@ -3293,6 +3390,11 @@ static void PostboxFreeStatePage()
     PostboxState* State = (PostboxState*) __atomic_exchange_n(
         (void**) &PostboxStatePtr, nullptr, __ATOMIC_ACQ_REL);
     if (!State) return;
+#ifdef POSTBOX_INLINE
+    // State is a loader-owned partition of the image block. Wipe only; the
+    // loader frees the whole block after the entry returns.
+    PostboxWipe(State, StateBytes);
+#else
     // The free helper now lives inside the page this call is about to wipe. Read
     // it out first; the g_Mm* macros must not be used after the exchange because
     // PostboxStatePtr is already null.
@@ -3300,6 +3402,7 @@ static void PostboxFreeStatePage()
     PostboxWipe(State, 0x2000);
     if (Free)
         ((FnMmFreeIndependentPages) Free)(State, 0x2000);
+#endif
 }
 
 // Reaper thread body. The assembly entry calls this at PASSIVE with the state
@@ -3315,6 +3418,13 @@ static void PostboxFreeStatePage()
 extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan* Plan)
 {
     if (!State || !Plan) return 0;
+#ifdef POSTBOX_INLINE
+    // The inline profile never starts a reaper. The loader owns and frees the
+    // whole image block after the entry returns; never free a partition here.
+    (void) State;
+    (void) Plan;
+    return 0;
+#else
 
     // Save the delay/free helpers before the sensitive residue is wiped.
     const address DelayThread = PostboxImportFrom(
@@ -3384,8 +3494,10 @@ extern "C" uint64_t PostboxReaperPrepare(PostboxState* State, PostboxReaperPlan*
     Plan->Size = Size;
     Plan->Free = (uint64_t) Free;
     return 1;
+#endif // POSTBOX_INLINE
 }
 
+#ifndef POSTBOX_INLINE
 // Arms the worker's terminal reaper path. The assembly epilogue consumes the
 // flag after it clears PostboxInFlight, then tail-jumps through the existing
 // PostboxReaperEntry stub. The stub frees the loader allocation
@@ -3417,6 +3529,7 @@ static bool PostboxStartReaper()
     print(INFO("Postbox: reaper armed on worker terminal path"));
     return true;
 }
+#endif // POSTBOX_INLINE
 
 // The client EPROCESS reference and exit synchronization are acquired once at
 // start and held for the channel lifetime. Teardown sets a flag and waits for
@@ -3425,6 +3538,10 @@ static bool PostboxStartReaper()
 static void PostboxReleaseProcess()
 {
     if (!PostboxStatePtr) return;
+#ifdef POSTBOX_INLINE
+    // No object reference was taken by the manual EPROCESS walk.
+    PostboxStatePtr->Process = nullptr;
+#else
     __atomic_store_n(&PostboxPollTeardown, true, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < 100000 &&
                        __atomic_load_n(&PostboxPollRefs, __ATOMIC_ACQUIRE); ++i)
@@ -3442,9 +3559,10 @@ static void PostboxReleaseProcess()
         if (g_ObDereferenceObject)
             PostboxDereferenceObject(Process);
     }
+#endif // POSTBOX_INLINE
 }
 
-static void PostboxMaybeReleaseProcess()
+[[maybe_unused]] static void PostboxMaybeReleaseProcess()
 {
     if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE))
         PostboxReleaseProcess();
@@ -3462,6 +3580,11 @@ static void PostboxDeadTick()
 {
     if (PostboxPeriodMs != 1000) return;
     if (++PostboxDeadTicks < 60) return;
+#ifdef POSTBOX_INLINE
+    // Loader-hosted: just stop the loop and return to the loader. The loader
+    // owns teardown, so never free or reaper a partition from here.
+    PostboxCancel();
+#else
     PostboxCancel();
     PostboxFreeStage();
     PostboxFreeState();
@@ -3469,6 +3592,7 @@ static void PostboxDeadTick()
     PostboxStatePtr->SessionId = 0;
     PostboxStatePtr->LastNonce = 0;
     PostboxStartReaper();
+#endif
 }
 
 #if defined(STACK_SPOOF) && defined(NMI_SANITIZE)
@@ -3555,6 +3679,7 @@ static void PostboxPollSpoof()
     PostboxPoll();
 }
 
+#ifndef POSTBOX_INLINE
 extern "C" void PostboxEventThreadEntry();
 extern "C" void PostboxEventStackEntry();
 
@@ -3783,16 +3908,19 @@ static bool PostboxStartEventAtStart()
     return true;
 }
 #endif
+#endif // POSTBOX_INLINE
 
 extern "C" void PostboxWorkRoutine(void*)
 {
     PostboxState* State = PostboxStatePtr;
     PostboxWorkContext* Ctx = State ? PostboxCtx(State) : nullptr;
+#ifndef POSTBOX_INLINE
     // The nt work thunk has already consumed [State+0x1000]. Clear the mapped
     // entry for the worker run and teardown; it is repopulated only immediately
     // before the next timer arm. The armed interval remains the unavoidable
     // residency window because the nt DPC cannot write the entry itself.
     if (Ctx) Ctx->Entry = 0;
+#endif
 #ifdef STACK_SPOOF
     // The worker runs at PASSIVE_LEVEL and owns the shadow stack. Enable the
     // per-API wrappers only here; the DPC path keeps its direct calls and can
@@ -3838,6 +3966,7 @@ extern "C" void PostboxWorkRoutine(void*)
         PostboxPollSpoof();
     }
 
+#ifndef POSTBOX_INLINE
     // The nt DPC only queues the work item; the worker re-arms the one-shot
     // timer after each poll. This runs at PASSIVE and before the spoof gate is
     // cleared, so the timer set uses the shadow stack. A stop sets Running=0
@@ -3850,6 +3979,7 @@ extern "C" void PostboxWorkRoutine(void*)
                           PostboxPeriodMs <= 8u ? 1u :
                           (PostboxPeriodMs <= 100u ? 10u : 50u));
     }
+#endif
 #ifdef STACK_SPOOF
     if (!(Ctx && Ctx->Event))
         g_PostboxApiShadow = 0;
@@ -3865,11 +3995,16 @@ static void PostboxPollAttached(void* MailboxProcess)
 
     PostboxKeyGuard KeyGuard;
 
-    // The stage and process pointers live in the detached KFWk block, not in
-    // the state page. Keep the stage address in a local for the poll body.
+    // The stage pointer lives in the state page for the inline E6 profile and
+    // in the detached KFWk block for the legacy profile. Keep it in a local.
+#ifdef POSTBOX_INLINE
+    uint8_t* const Stage = PostboxStatePtr->Stage;
+    if (!Stage) return;
+#else
     PostboxWorkContext* const W = PostboxCtx(PostboxStatePtr);
     if (!W || !W->Stage) return;
     uint8_t* const Stage = W->Stage;
+#endif
 
     PostboxHeader Sealed{};
     if (!PostboxCopySpoof(MailboxProcess, (address) MailboxVa, &Sealed, sizeof(Sealed), false))
@@ -4042,7 +4177,12 @@ static void PostboxPollAttached(void* MailboxProcess)
     PostboxIdleMs = 0;
     // Keep the 4 ms cadence only while the NMI sanitizer needs it. A normal
     // request/response channel is responsive enough at 64 ms and does 16x fewer
-    // worker/DPC context switches during an active hold.
+    // context switches during an active hold.
+#ifdef POSTBOX_INLINE
+    // No timer to re-arm: the loop reads PostboxPeriodMs directly. A
+    // successful request returns the poll to the active 4 ms bucket.
+    PostboxPeriodMs = 4;
+#else
     uint32_t ActiveMs = 64;
 #ifdef NMI_SANITIZE
     if (PostboxStatePtr->NmiSanitize.Active) ActiveMs = 4;
@@ -4061,6 +4201,7 @@ static void PostboxPollAttached(void* MailboxProcess)
             (void) PostboxArm(ActiveMs, ActiveMs <= 8u ? 1u : 10u);
         }
     }
+#endif
 
     int32_t Status = 0;
     const uint8_t* ResponseBody = nullptr;
@@ -4289,11 +4430,14 @@ static void PostboxPollAttached(void* MailboxProcess)
     }
     }
 
+#ifndef POSTBOX_INLINE
     const void* EventHandle = (Op == pb_ping && Plain.Address)
                                   ? (void*) (uintptr_t) Plain.Address : nullptr;
+#endif
     (void) PostboxRespond(PostboxStatePtr->MailboxVa, BufferVa, MailboxProcess, Seq, Nonce, Op,
                           Status, ResponseBody, ResponseLen, KeyGuard);
     PostboxWipe(Stage, BodyBytes);
+#ifndef POSTBOX_INLINE
 #ifndef POSTBOX_NMI_ALLOW_MAPPED_CALLBACK
     if (EventHandle)
     {
@@ -4304,9 +4448,15 @@ static void PostboxPollAttached(void* MailboxProcess)
 #endif
     }
 #endif
+#endif // POSTBOX_INLINE
 
     if (Op == pb_stop)
     {
+#ifdef POSTBOX_INLINE
+        // Authenticated stop: acknowledge, clear Running and return to the
+        // loader's PostboxStartInline loop. The loader frees the image block.
+        PostboxCancel();
+#else
         // The stop is authenticated and acknowledged; now cancel. The work item clears
         // PostboxInFlight on its way out, so do not wait here.
         PostboxCancel();
@@ -4316,6 +4466,7 @@ static void PostboxPollAttached(void* MailboxProcess)
         PostboxStatePtr->SessionId = 0;
         PostboxStatePtr->LastNonce = 0;
         PostboxStartReaper();
+#endif
     }
 
     PostboxWipe(&Plain, sizeof(Plain));
@@ -4339,9 +4490,29 @@ static void PostboxPollAttachedSpoof(void* MailboxProcess)
 
 // Poll entry: the worker uses the cached client EPROCESS; the process exit
 // synchronization is held for the whole channel lifetime. The poll attaches once
-// around the poll body and detaches afterwards.
+// around the poll body and detaches afterwards. The inline profile uses the
+// manual-walk EPROCESS and CR3 copy, so it neither attaches nor references one.
 static void PostboxPoll()
 {
+#ifdef POSTBOX_INLINE
+    if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE)) return;
+    if (!PostboxStatePtr || !PostboxStatePtr->MailboxVa || !PostboxStatePtr->Stage)
+    {
+        // A zeroed/corrupted loader partition ends the loop; the loader frees.
+        PostboxCancel();
+        return;
+    }
+
+    void* Process = PostboxStatePtr->Process;
+    if (!Process)
+    {
+        PostboxDeadTick();
+        PostboxIdleTick();
+        return;
+    }
+
+    PostboxPollAttachedSpoof(Process);
+#else
     if (__atomic_load_n(&PostboxPollTeardown, __ATOMIC_ACQUIRE)) return;
     __atomic_add_fetch(&PostboxPollRefs, 1, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&PostboxPollTeardown, __ATOMIC_ACQUIRE) ||
@@ -4390,7 +4561,282 @@ static void PostboxPoll()
     PostboxDetachProcess(&ApcState);
     __atomic_sub_fetch(&PostboxPollRefs, 1, __ATOMIC_ACQ_REL);
     PostboxMaybeReleaseProcess();
+#endif // POSTBOX_INLINE
 }
+
+#ifdef POSTBOX_INLINE
+// ---------------------------------------------------------------------------
+// Loader-hosted inline channel (E1/E6).
+//
+// The loader calls PostboxStart from its entry thread and blocks until the
+// authenticated pb_stop clears PostboxRunning. No timer, DPC, work item, worker
+// thread, process reference, attach, or Mm* allocation is used:
+//   * client EPROCESS is found by walking ActiveProcessLinks from KPCR;
+//   * mailbox copies go through the in-house CR3 CopyVirtualMemory;
+//   * the poll wait is a TSC busy-loop;
+//   * state/stage/shadow are loader-reserved partitions of the image block.
+// ---------------------------------------------------------------------------
+
+static void* PostboxInlineCurrentProcess()
+{
+    const uint64_t Kpcr = __readmsr(0xC0000101);
+    if (!IsObjectKernelPointer(Kpcr)) return nullptr;
+    void* Thread = *(void* const*) (uintptr_t) (Kpcr + 0x188);
+    if (!IsObjectKernelPointer((uint64_t) (uintptr_t) Thread)) return nullptr;
+    // KTHREAD+0x98 = ApcState; KAPC_STATE.Process is +0x20.
+    void* Process = *(void* const*) ((uintptr_t) Thread + 0x98 + 0x20);
+    return IsObjectKernelPointer((uint64_t) (uintptr_t) Process) ? Process : nullptr;
+}
+
+static uint8_t* PostboxInlineThreadObject()
+{
+    const uint64_t Kpcr = __readmsr(0xC0000101);
+    if (!Kpcr) return nullptr;
+    return *(uint8_t**) (uintptr_t) (Kpcr + 0x188);
+}
+
+static void* PostboxInlineLookupProcess(uint64_t Pid)
+{
+    void* Current = PostboxInlineCurrentProcess();
+    if (!Current) return nullptr;
+    const _EPROCESS* Start = (const _EPROCESS*) Current;
+    const _EPROCESS* P = Start;
+    for (uint32_t Steps = 0; Steps < 0x10000; ++Steps)
+    {
+        if ((uint64_t) (uintptr_t) P->UniqueProcessId == Pid)
+            return (void*) P;
+        const _LIST_ENTRY* Next = P->ActiveProcessLinks.Flink;
+        if (!Next || !IsObjectKernelPointer((uint64_t) (uintptr_t) Next))
+            return nullptr;
+        P = (const _EPROCESS*) (uintptr_t)
+            ((const uint8_t*) Next - offsetof(_EPROCESS, ActiveProcessLinks));
+        if (P == Start) break;
+    }
+    return nullptr;
+}
+
+// TSC busy-wait. The inline profile has no KeDelayExecutionThread call; 3 GHz
+// is a conservative x64 TSC estimate and only the poll cadence depends on it.
+static void PostboxInlineWait(uint32_t Milliseconds)
+{
+    const uint64_t Start = __rdtsc();
+    const uint64_t Ticks = (uint64_t) Milliseconds * 3000000ull;
+    while ((__rdtsc() - Start) < Ticks) __builtin_ia32_pause();
+}
+
+// E5 inline: KTHREAD.KernelApcDisable is decremented on enter and incremented
+// on leave, matching KeEnterCriticalRegion/KeLeaveCriticalRegion on 19041.
+static void PostboxInlineApcsDisable()
+{
+    uint8_t* Thread = PostboxInlineThreadObject();
+    if (!Thread) return;
+    volatile int16_t* ApcDisable = reinterpret_cast<volatile int16_t*>(Thread + 0x1E4);
+    *ApcDisable = static_cast<int16_t>(*ApcDisable - 1);
+}
+
+static void PostboxInlineApcsEnable()
+{
+    uint8_t* Thread = PostboxInlineThreadObject();
+    if (!Thread) return;
+    volatile int16_t* ApcDisable = reinterpret_cast<volatile int16_t*>(Thread + 0x1E4);
+    *ApcDisable = static_cast<int16_t>(*ApcDisable + 1);
+}
+
+// E2 for the loader thread: point its ETHREAD.Win32StartAddress at a backed nt
+// export. The name is compile-time encoded so the resident image has no
+// plaintext "PsCreateSystemThread" string.
+static void PostboxInlineSpoofThreadStart(address Nt)
+{
+    if (!Nt) return;
+    static constexpr EncodedName Name = EncodeName("PsCreateSystemThread");
+    char Decoded[40] = {};
+    uint32_t i = 0;
+    for (; i < sizeof(Decoded) - 1 && Name.Bytes[i]; ++i)
+        Decoded[i] = (char) ((unsigned char) Name.Bytes[i] ^ SEED);
+    Decoded[i] = 0;
+    const address Target = FindFuncExports(Nt, Decoded);
+    PostboxWipe(Decoded, sizeof(Decoded));
+    if (!Target) return;
+
+    uint8_t* Thread = PostboxInlineThreadObject();
+    if (!Thread) return;
+    // ETHREAD+0x4D0 = Win32StartAddress on 19041.
+    PostboxWriteUnaligned<uint64_t>(Thread + 0x4D0, (uint64_t) (uintptr_t) Target);
+}
+
+static void PostboxInlineStartFailure()
+{
+    if (!PostboxStatePtr) return;
+    PostboxFreeState();
+    PostboxFreeStatePage();
+}
+
+static bool PostboxStartInline(const PostboxConfig* Config)
+{
+    PostboxStartFailure = 30;
+    if (!Config) return false;
+    if (!(Config->Reserved & PostboxConfigReservedGlobalPte))
+    {
+        // The inline profile only consumes the loader-reserved global-PTE
+        // layout; an Mm independent-page config belongs to the legacy path.
+        PostboxStartFailure = 24;
+        return false;
+    }
+
+    const uint64_t RawBase = Config->Layout.RawBase;
+    const uint64_t AllocSize = Config->Layout.AllocSize;
+    const uint64_t ImageBase = Config->Layout.ImageBase;
+    const uint64_t ImageSize = Config->Layout.ImageSize;
+    // Same allocation bound as ProtectImageSectionsLayout: the loader caps the
+    // PE image well below this, and a malformed layout must not make the driver
+    // carve partitions out of an arbitrary kernel range.
+    constexpr uint64_t PostboxInlineMaxBytes = 0x10000000;   // 256 MiB
+    if (Config->Layout.Magic != PostboxLayoutMagic ||
+        Config->Layout.Version != PostboxLayoutVersion ||
+        !Config->Layout.SectionCount ||
+        Config->Layout.SectionCount > PostboxMaxSections ||
+        !RawBase || !AllocSize || !ImageBase || !ImageSize ||
+        ImageSize > AllocSize || AllocSize > PostboxInlineMaxBytes ||
+        ImageSize > PostboxInlineMaxBytes)
+    {
+        PostboxStartFailure = 24;
+        return false;
+    }
+
+    const uint64_t RawEnd = RawBase + AllocSize;
+    const uint64_t ImageEnd = ImageBase + ImageSize;
+    const uint64_t ShadowVa = RawEnd - ShadowBytes;
+    const uint64_t StageVa = ShadowVa - StageAllocBytes;
+    const uint64_t StateVa = StageVa - StateBytes;
+    if (RawEnd < RawBase ||
+        RawEnd < ShadowBytes + StageAllocBytes + StateBytes ||
+        StateVa < ImageEnd || StateVa < ImageBase ||
+        ShadowVa + ShadowBytes != RawEnd)
+    {
+        PostboxStartFailure = 24;
+        return false;
+    }
+
+    MemSetPreStartNtoskrnl(Config->Layout.NtoskrnlBase);
+    PostboxStatePtr = (PostboxState*) (uintptr_t) StateVa;
+    PostboxWipe(PostboxStatePtr, StateBytes);
+    MemAdoptCaches(&PostboxStatePtr->Caches);
+
+    PostboxStatePtr->MailboxVa = Config->MailboxVa;
+    PostboxStatePtr->Stage = (uint8_t*) (uintptr_t) StageVa;
+    PostboxStatePtr->StageIndependent = true;   // legacy frees must not run
+    PostboxWipe(PostboxStatePtr->Stage, StageAllocBytes);
+    PostboxWipe((void*) (uintptr_t) ShadowVa, ShadowBytes);
+    PostboxStatePtr->SessionId = Config->SessionId;
+    PostboxStatePtr->LastSeq = 0;
+    PostboxStatePtr->LastNonce = 0;
+    PostboxStatePtr->AuthFailures = 0;
+
+    uint8_t Master[32];
+    for (uint32_t i = 0; i < sizeof(Master); ++i) Master[i] = Config->Key[i];
+    pb::DerivePostboxKeys(&PostboxStatePtr->Keys, Master);
+    PostboxWipe(Master, sizeof(Master));
+    // Resident keys stay masked exactly like the legacy profile; KeyGuard
+    // unmasks a stack copy only for an individual crypto call.
+    pb::MaskPostboxKeys(&PostboxStatePtr->Keys, PostboxStatePtr->SessionId);
+
+    // Hard zero-API gate: this path never resolves the legacy import table, so
+    // every slot must still be zero. A half-populated table would mean a later
+    // wrapper could call a Windows routine from the inline loop.
+    const PostboxImports& I = PostboxStatePtr->Imports;
+    if (I.KeInitializeTimerEx || I.KeInitializeDpc || I.KeSetCoalescableTimer ||
+        I.KeCancelTimer || I.KeFlushQueuedDpcs || I.ExQueueWorkItem ||
+        I.PsLookupProcessByProcessId || I.ObDereferenceObject ||
+        I.KeDelayExecutionThread || I.ExAllocatePoolWithTag || I.ExFreePool ||
+        I.MmCopyVirtualMemory || I.PsGetCurrentProcess ||
+        I.PsCreateSystemThreadEvent || I.MmAllocateIndependentPages ||
+        I.MmSetPageProtection || I.MmFreeIndependentPages ||
+        I.KeStackAttachProcess || I.KeUnstackDetachProcess)
+    {
+        PostboxStartFailure = 33;
+        PostboxInlineStartFailure();
+        return false;
+    }
+
+    void* Process = PostboxInlineLookupProcess(Config->Pid);
+    if (!Process)
+    {
+        PostboxStartFailure = 31;
+        PostboxInlineStartFailure();
+        return false;
+    }
+    const _EPROCESS* EProcess = (const _EPROCESS*) Process;
+    if ((uint64_t) EProcess->CreateTime.QuadPart != Config->CreateTime)
+    {
+        PostboxStartFailure = 32;
+        PostboxInlineStartFailure();
+        return false;
+    }
+    PostboxStatePtr->Process = Process;
+
+#ifdef NMI_SANITIZE
+    // Fail-closed, non-registering sanitizer setup: zero the callback state and
+    // then retain only the image range that the frame sanitizer uses for its
+    // range checks. No PostboxNmiSanitizeEntry is ever registered inline.
+    (void) PostboxNmiSanitizeInit(PostboxStatePtr, ImageBase, ImageSize);
+    PostboxStatePtr->NmiSanitize.ImageBase = ImageBase;
+    PostboxStatePtr->NmiSanitize.ImageSize = ImageSize;
+#endif
+
+    const address Nt = GetNtoskrnl();
+    if (Nt)
+    {
+#if defined(NMI_SANITIZE)
+        PostboxNmiFindNt(PostboxStatePtr, Nt);
+#endif
+#if defined(NMI_SANITIZE) && defined(STACK_SPOOF)
+        g_PostboxShadowJumpGadget = PostboxNmiFindShadowJumpGadget(
+            Nt, PostboxStatePtr->NmiSanitize.NtSize);
+        PostboxStatePtr->NmiSanitize.PopRspRet = PostboxNmiFindPopRspRet(
+            Nt, PostboxStatePtr->NmiSanitize.NtSize);
+        PostboxStatePtr->NmiSanitize.PopRspRetSkip = PostboxNmiFindPopRspRetSkip(
+            Nt, PostboxStatePtr->NmiSanitize.NtSize);
+        g_PostboxPopRspRet = PostboxStatePtr->NmiSanitize.PopRspRet;
+        g_PostboxPopRspRetSkip =
+            (g_PostboxShadowJumpGadget &&
+             PostboxStatePtr->NmiSanitize.PopRspRetSkip)
+                ? PostboxStatePtr->NmiSanitize.PopRspRetSkip : 0;
+#endif
+        PostboxInlineSpoofThreadStart(Nt);
+    }
+    else
+    {
+        print(ERROR("Postbox: inline start has no ntoskrnl base"));
+    }
+
+    PostboxPeriodMs = 4;
+    PostboxIdleMs = 0;
+    PostboxDeadTicks = 0;
+    PostboxInFlight = 0;
+    __atomic_store_n(&PostboxRunning, 1, __ATOMIC_RELEASE);
+
+    PostboxInlineApcsDisable();
+    while (__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE))
+    {
+        __atomic_store_n(&PostboxInFlight, 1, __ATOMIC_RELEASE);
+        PostboxWorkRoutine(nullptr);
+        // Redirect any detector KAPC queued during the mapped poll before APCs
+        // are re-enabled after the loop. The neutralizer only patches memory;
+        // the inline import table is empty, so it never frees or calls nt.
+#if defined(NMI_SANITIZE)
+        PostboxNeutralizeDetectorApcs();
+#endif
+        __atomic_store_n(&PostboxInFlight, 0, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&PostboxRunning, __ATOMIC_ACQUIRE)) break;
+        PostboxInlineWait(PostboxPeriodMs);
+    }
+    PostboxInlineApcsEnable();
+
+    // No process reference was taken; only clear the pointer.
+    if (PostboxStatePtr) PostboxStatePtr->Process = nullptr;
+    return true;
+}
+#endif // POSTBOX_INLINE
 
 // Starts the channel from a loader-supplied config. PASSIVE_LEVEL (DriverEntry).
 bool PostboxStart(const PostboxConfig* Config)
@@ -4410,6 +4856,19 @@ bool PostboxStart(const PostboxConfig* Config)
     if (!PostboxConfigValid(*Config, &ConfigError))
     {
         if (ConfigError) PostboxStartFailure = ConfigError;
+        return false;
+    }
+#ifdef POSTBOX_INLINE
+    // E1: the loader's entry thread runs the persistent poll inline and blocks
+    // here until the authenticated stop.
+    return PostboxStartInline(Config);
+#else
+    // This build owns an Mm independent-page allocation and would dereference
+    // the Mm* helpers. A global-PTE config (loader-owned partitions) must use
+    // the POSTBOX_INLINE driver; fail closed instead of calling a null helper.
+    if (!(Config->Reserved & PostboxConfigReservedIndependent))
+    {
+        PostboxStartFailure = 24;
         return false;
     }
     MemSetPreStartNtoskrnl(Config->Layout.NtoskrnlBase);
@@ -4784,8 +5243,10 @@ bool PostboxStart(const PostboxConfig* Config)
           MailboxPid, (void*) (uintptr_t) PostboxStatePtr->MailboxVa);
 #endif
     return true;
+#endif // POSTBOX_INLINE
 }
 
+#ifndef POSTBOX_INLINE
 // Wait up to 1 s for the detached work item to clear PostboxInFlight. False
 // means the worker is still in flight and the whole state must stay resident.
 static bool PostboxWaitForWorker()
@@ -4803,11 +5264,17 @@ static bool PostboxWaitForWorker()
     }
     return true;
 }
+#endif // POSTBOX_INLINE
 
 // External teardown (DriverExit / SCM unload). PASSIVE_LEVEL. A manual map has no unload
 // callback, so the client's op_stop is the path that matters there.
 void PostboxStop()
 {
+#ifdef POSTBOX_INLINE
+    // Loader-hosted: stop the inline loop and return. The loader owns the
+    // image block, so never free or reaper a partition from here.
+    __atomic_store_n(&PostboxRunning, 0, __ATOMIC_RELEASE);
+#else
 #ifdef POSTBOX_NMI
     // Also covers a second stop after the timer was already cancelled.
     PostboxNmiUninstall();
@@ -4868,6 +5335,7 @@ void PostboxStop()
         PostboxFreeStatePage();
     print(INFO("Postbox: stopped"));
     __atomic_store_n(&PostboxTeardown, 0, __ATOMIC_RELEASE);
+#endif // POSTBOX_INLINE
 }
 
 #ifdef DEBUG

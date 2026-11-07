@@ -275,9 +275,11 @@ static_assert(offsetof(PostboxConfig, MmFreeIndependentPages) == 0x108,
 // ---------------------------------------------------------------------------
 
 constexpr uint32_t PostboxConfigVersion = 4;
+// Bit 0: the loader mapped the image with MmAllocateIndependentPages, so the
+// legacy self-free path may call MmFreeIndependentPages.
 constexpr uint32_t PostboxConfigReservedIndependent = 1;
-// Bit 1: the loader mapped the image with its own global PTEs (locked user
-// pages in the shared KUSER_SHARED_DATA PT window). There is no Mm* allocation
+// Bit 1: the loader mapped the image with its own global PTEs and reserved the
+// state/stage/shadow partitions in the same block. There is no Mm* allocation
 // and the driver must never call MmFreeIndependentPages for this image.
 constexpr uint32_t PostboxConfigReservedGlobalPte = 2;
 
@@ -411,7 +413,8 @@ inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullp
     if (!cfg.Layout.NtoskrnlBase) return fail();
     // A persistent image is either an Mm independent-page allocation (bit 0,
     // self-free uses MmFreeIndependentPages) or an in-house global PTE mapping
-    // (bit 1, no Mm* pointer at all). A pool image must fail closed.
+    // (bit 1, no Mm* pointer at all). A pool image, or a config claiming both
+    // layouts, must fail closed.
     const bool independent = (cfg.Reserved & PostboxConfigReservedIndependent) != 0;
     const bool globalPte = (cfg.Reserved & PostboxConfigReservedGlobalPte) != 0;
     if ((!independent && !globalPte) || (independent && globalPte)) return fail();
@@ -420,6 +423,8 @@ inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullp
 
     if (!PostboxKeyNonZero(cfg.Key, sizeof(cfg.Key))) return fail();
 
+    // The global-PTE layout is owned and freed by the loader; the driver never
+    // consumes an Mm* helper for it.
     if (!globalPte &&
         (!cfg.MmAllocateIndependentPages || !cfg.MmSetPageProtection ||
          !cfg.MmFreeIndependentPages))

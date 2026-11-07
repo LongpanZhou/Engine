@@ -28,12 +28,28 @@ endif()
 # loader entry and the image is freed afterwards, so there is no resident
 # driver-side object. The persistent profile below remains the default.
 option(POSTBOX_JOB_ONLY "Job-only batch driver (no persistent channel)" OFF)
+option(POSTBOX_INLINE "Loader-hosted inline persistent channel (zero Windows calls)" OFF)
+if(POSTBOX_JOB_ONLY AND POSTBOX_INLINE)
+    message(FATAL_ERROR "POSTBOX_JOB_ONLY and POSTBOX_INLINE are mutually exclusive")
+endif()
 if(POSTBOX_JOB_ONLY)
     list(APPEND VARIANT_DEFINES
             POSTBOX_JOB
             POSTBOX_JOB_ONLY
             NO_MAP_TABLE
             MANUAL_MAP_ONLY)
+elseif(POSTBOX_INLINE)
+    # E1/E6: the persistent channel runs inline in the loader's entry thread.
+    # The loader reserves state/stage/shadow in the image block, so the driver
+    # has no timer/DPC/work item, worker thread, or Mm* page allocation.
+    list(APPEND VARIANT_DEFINES
+            NO_MAP_TABLE          # no dedicated PTE/map table
+            POSTBOX_CHANNEL       # persistent mailbox channel
+            MANUAL_MAP_ONLY       # no SCM/loader-entry path
+            POSTBOX_INLINE        # loader-hosted inline poll loop
+            NMI_SANITIZE          # fail-closed sanitizer/gadget setup
+            STACK_SPOOF           # per-call nt return-address shadow
+    )
 else()
     # The stealth deployment profile is unconditional. These are not options: a
     # non-stealth build is not a supported product configuration.
@@ -90,6 +106,17 @@ if(POSTBOX_JOB_ONLY)
         endif()
     endforeach()
 endif()
+# The inline profile promises a zero-call poll loop. Reject the test switches
+# that would reintroduce DPCs, a callback thread, or a registered mapped NMI
+# callback into the same image.
+if(POSTBOX_INLINE)
+    foreach(_Probe E3_DPC_PROBE NMI_PROBE POSTBOX_KEEP_THREAD_SPOOF
+                   POSTBOX_NMI_ALLOW_MAPPED_CALLBACK)
+        if(${_Probe})
+            message(FATAL_ERROR "POSTBOX_INLINE cannot be combined with ${_Probe}")
+        endif()
+    endforeach()
+endif()
 
 set(POSTBOX_NMI_SOURCES)
 if(POSTBOX_NMI)
@@ -130,21 +157,30 @@ if(POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
     list(APPEND VARIANT_DEFINES POSTBOX_ALLOW_MID_FUNCTION_GADGETS)
 endif()
 # The job-only image never consumes this persistent-channel define.
-if(POSTBOX_EVENT_START AND NOT POSTBOX_JOB_ONLY)
+if(POSTBOX_EVENT_START AND NOT POSTBOX_JOB_ONLY AND NOT POSTBOX_INLINE)
     list(APPEND VARIANT_DEFINES POSTBOX_EVENT_START)
 endif()
 
-# The persistent build needs the reaper/NMI/stack-spoof assembly. The job-only
-# build has none of those mechanisms, so it links only main.cpp.
+# The persistent build needs the reaper/NMI/stack-spoof assembly. The inline
+# profile has no reaper and no worker thread, so it links only the NMI entry and
+# the per-call stack-spoof thunks. The job-only build has none of these
+# mechanisms, so it links only main.cpp.
 set(DRIVER_SOURCES main.cpp)
 if(NOT POSTBOX_JOB_ONLY)
     enable_language(ASM)
-    list(APPEND DRIVER_SOURCES
-            ${POSTBOX_NMI_SOURCES}
-            PostboxReaper.S
-            PostboxNmiEntry.S
-            PostboxStackSpoof.S
-            PostboxThreadStart.S)
+    if(POSTBOX_INLINE)
+        list(APPEND DRIVER_SOURCES
+                ${POSTBOX_NMI_SOURCES}
+                PostboxNmiEntry.S
+                PostboxStackSpoof.S)
+    else()
+        list(APPEND DRIVER_SOURCES
+                ${POSTBOX_NMI_SOURCES}
+                PostboxReaper.S
+                PostboxNmiEntry.S
+                PostboxStackSpoof.S
+                PostboxThreadStart.S)
+    endif()
 endif()
 wdk_add_driver(Driver ${DRIVER_SOURCES})
 
