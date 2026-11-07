@@ -143,7 +143,8 @@ if(NOT POSTBOX_JOB_ONLY)
             ${POSTBOX_NMI_SOURCES}
             PostboxReaper.S
             PostboxNmiEntry.S
-            PostboxStackSpoof.S)
+            PostboxStackSpoof.S
+            PostboxThreadStart.S)
 endif()
 wdk_add_driver(Driver ${DRIVER_SOURCES})
 

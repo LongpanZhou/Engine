@@ -129,7 +129,6 @@ using FnMmCopyVirtualMemory = int32_t (*)(void* SourceProcess, void* SourceAddre
 using FnKeIpiGenericCall = uint64_t (*)(uint64_t (*)(uint64_t), uint64_t);
 using FnKeQueryInterruptTime = uint64_t (*)(uint64_t* PerformanceCounter);
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
-using FnPsLookupThreadByThreadId = int32_t (*)(void* ThreadId, void** Thread);
 using FnPsCreateSystemThread = int32_t (*)(void** ThreadHandle, uint32_t DesiredAccess,
                                            void* ObjectAttributes, void* ProcessHandle,
                                            void* ClientId, void* StartRoutine,
@@ -173,7 +172,6 @@ static address g_MmCopyVirtualMemory_Raw = 0;
 // Thread-spoof path; POSTBOX_KEEP_THREAD_SPOOF builds only.
 static address g_PsCreateSystemThread_Raw = 0;
 static address g_ZwClose_Raw = 0;
-static address g_PsLookupThreadByThreadId_Raw = 0;
 #endif
 
 static volatile long PostboxRunning = 0;
@@ -239,7 +237,6 @@ struct PostboxImports
     // KTHREAD.KernelApcDisable counter is inline (E5), so no resolver slot is
     // needed. The worker also uses KeQueryInterruptTimePrecise for the 1 s NMI
     // refresh deadline.
-    uint32_t PsLookupThreadByThreadId;
     uint32_t KeQueryInterruptTime;
     uint32_t KeStackAttachProcess;
     uint32_t KeUnstackDetachProcess;
@@ -251,10 +248,6 @@ struct PostboxImports
     uint32_t ExEventObjectType;
     uint32_t PsTerminateSystemThread;
 };
-
-#ifdef POSTBOX_KEEP_THREAD_SPOOF
-[[maybe_unused]] static void PostboxSpoofThreadStart(void* ThreadId);
-#endif
 
 // NMI-gate imports. Kept in the state page so the NMI build's .data does not
 // carry thirteen ntoskrnl routine pointers. PostboxNmiInstall runs after the
@@ -379,6 +372,24 @@ static_assert(sizeof(PostboxThreadLoopContext) == 0x30,
               "PostboxThreadLoop context size changed");
 #endif
 
+// E2: per-thread entry context. The assembly thunk patches the new thread's
+// ETHREAD.Win32StartAddress from SpoofTarget, then tail-jumps to Start with
+// Context in RCX. This removes PsLookupThreadByThreadId and its reference.
+struct PostboxThreadStartContext
+{
+    uint64_t Start;
+    uint64_t Context;
+    uint64_t SpoofTarget;
+};
+static_assert(offsetof(PostboxThreadStartContext, Start) == 0x00,
+              "thread start context layout changed");
+static_assert(offsetof(PostboxThreadStartContext, Context) == 0x08,
+              "thread start context layout changed");
+static_assert(offsetof(PostboxThreadStartContext, SpoofTarget) == 0x10,
+              "thread start context layout changed");
+static_assert(sizeof(PostboxThreadStartContext) == 0x18,
+              "thread start context size changed");
+
 // The live protocol state (config, keys, timer/DPC/work, client EPROCESS, stage)
 // lives on a separate independent RW/NX page. Only this pointer stays in .data.
 struct PostboxState
@@ -429,6 +440,10 @@ struct PostboxState
     // cannot shift the E3 probe result's fixed KD offset (0x308).
     PostboxNmiImports NmiImports;
 #endif
+    // E2 start thunks: each thread patches its own Win32StartAddress before
+    // entering the real routine; no lookup/reference is needed.
+    PostboxThreadStartContext EventStart;
+    PostboxThreadStartContext UmsStart;
 #if defined(STACK_SPOOF) && defined(POSTBOX_KEEP_THREAD_SPOOF)
     // Test-only fallback thread contexts; not present in the stealth image.
     PostboxThreadLoopContext MonitorLoop;
@@ -525,9 +540,6 @@ static address PostboxImport(uint32_t Rva)
 #define g_MmAllocateIndependentPages (PostboxImport(PostboxStatePtr->Imports.MmAllocateIndependentPages))
 #define g_MmSetPageProtection (PostboxImport(PostboxStatePtr->Imports.MmSetPageProtection))
 #define g_MmFreeIndependentPages (PostboxImport(PostboxStatePtr->Imports.MmFreeIndependentPages))
-#ifdef POSTBOX_KEEP_THREAD_SPOOF
-#define g_PsLookupThreadByThreadId (PostboxImport(PostboxStatePtr->Imports.PsLookupThreadByThreadId))
-#endif
 #define g_KeQueryInterruptTime (PostboxImport(PostboxStatePtr->Imports.KeQueryInterruptTime))
 
 #ifdef STACK_SPOOF
@@ -535,6 +547,7 @@ static address PostboxImport(uint32_t Rva)
 // the worker's stack-spoof setup and the preserved thread-loop fallback.
 extern "C" uint64_t g_PostboxPopRspRet;
 extern "C" uint64_t g_PostboxPopRspRetSkip;
+extern "C" void PostboxThreadStart(void* Context);
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
 extern "C" void PostboxThreadLoop();
 #endif
@@ -2377,7 +2390,7 @@ static bool PostboxResolve(address* IpiGenericCallOut)
     // anti-static-scan, not secrecy: decoded into stack buffers and wiped after the
     // resolve. The resolved pointers remain in .data.
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
-    constexpr uint32_t ImportCount = 29;
+    constexpr uint32_t ImportCount = 28;
 #else
     constexpr uint32_t ImportCount = 26;
 #endif
@@ -2405,9 +2418,6 @@ static bool PostboxResolve(address* IpiGenericCallOut)
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
         EncodeName("PsCreateSystemThread"),
         EncodeName("NtClose"),
-#endif
-#ifdef POSTBOX_KEEP_THREAD_SPOOF
-        EncodeName("PsLookupThreadByThreadId"),
 #endif
         EncodeName("KeQueryInterruptTimePrecise"),
         EncodeName("KeStackAttachProcess"),
@@ -2466,8 +2476,7 @@ static bool PostboxResolve(address* IpiGenericCallOut)
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsCreateSystemThread_Raw = Functions[17];
     g_ZwClose_Raw = Functions[18];
-    g_PsLookupThreadByThreadId_Raw = Functions[19];
-    g_KeQueryInterruptTime_Raw = Functions[20];
+    g_KeQueryInterruptTime_Raw = Functions[19];
 #else
     g_KeQueryInterruptTime_Raw = Functions[17];
 #endif
@@ -2808,26 +2817,6 @@ static void PostboxCloseEventThread(void* Handle)
     return ((FnPsCreateSystemThread) g_PsCreateSystemThread)(
         ThreadHandle, DesiredAccess, ObjectAttributes, ProcessHandle, ClientId,
         StartRoutine, StartContext);
-}
-
-// Preserved start-address spoof. The zero-thread path creates no ETHREAD, but
-// the fallback thread design still rewrites the field unKOver's
-// ThreadQuerySetWin32StartAddress path reads.
-[[maybe_unused]] static void PostboxSpoofThreadStart(void* ThreadId)
-{
-    if (!ThreadId || !g_PsLookupThreadByThreadId) return;
-    void* ThreadObj = nullptr;
-    if (((FnPsLookupThreadByThreadId) g_PsLookupThreadByThreadId)(ThreadId, &ThreadObj) < 0 ||
-        !ThreadObj)
-        return;
-    auto* Eth = (uint8_t*) (uintptr_t) ThreadObj;
-    *(uint64_t*) (Eth + 0x4D0) = (uint64_t) (uintptr_t) g_PsCreateSystemThread;
-#ifdef NMI_PROBE
-    if (PostboxStatePtr)
-        __atomic_add_fetch(&PostboxStatePtr->NmiSanitize.ThreadStartSpoofed, 1,
-                           __ATOMIC_ACQ_REL);
-#endif
-    PostboxDereferenceObject(ThreadObj);
 }
 
 [[maybe_unused]] static int32_t PostboxCloseHandle(void* Handle)
@@ -3655,9 +3644,12 @@ static bool PostboxStartEventThread(void* UserHandle)
     Ctx->Event = Event;
     Ctx->EventIsClient = 1;
     Ctx->EventEntry = (uint64_t) (uintptr_t) &PostboxEventThreadEntry;
+    S->EventStart.Start = (uint64_t) (uintptr_t) S->WorkJump;
+    S->EventStart.Context = (uint64_t) (uintptr_t) &Ctx->EventEntry;
+    S->EventStart.SpoofTarget = (uint64_t) (uintptr_t) g_PsCreateSystemThreadEvent;
     void* Thread = nullptr;
-    if (PostboxCreateEventThread(&Thread, (void*) (uintptr_t) S->WorkJump,
-                                 &Ctx->EventEntry) < 0 ||
+    if (PostboxCreateEventThread(&Thread, (void*) &PostboxThreadStart,
+                                 &S->EventStart) < 0 ||
         !Thread)
     {
         Ctx->EventEntry = 0;
@@ -3775,9 +3767,13 @@ static bool PostboxStartEventAtStart()
     Ctx->Event = nullptr;
     Ctx->EventIsClient = 0;
 
+    PostboxStatePtr->UmsStart.Start = (uint64_t) (uintptr_t) Ums;
+    PostboxStatePtr->UmsStart.Context = (uint64_t) (uintptr_t) &Ctx->StartSwitch;
+    PostboxStatePtr->UmsStart.SpoofTarget =
+        (uint64_t) (uintptr_t) g_PsCreateSystemThreadEvent;
     void* Thread = nullptr;
-    if (PostboxCreateEventThread(&Thread, (void*) (uintptr_t) Ums,
-                                 &Ctx->StartSwitch) < 0 ||
+    if (PostboxCreateEventThread(&Thread, (void*) &PostboxThreadStart,
+                                 &PostboxStatePtr->UmsStart) < 0 ||
         !Thread)
     {
         PostboxStartFailure = 48;
@@ -4551,9 +4547,6 @@ bool PostboxStart(const PostboxConfig* Config)
     PostboxStatePtr->Imports.PsCreateSystemThread = PostboxRva(g_PsCreateSystemThread_Raw);
     PostboxStatePtr->Imports.ZwClose = PostboxRva(g_ZwClose_Raw);
 #endif
-#ifdef POSTBOX_KEEP_THREAD_SPOOF
-    PostboxStatePtr->Imports.PsLookupThreadByThreadId = PostboxRva(g_PsLookupThreadByThreadId_Raw);
-#endif
     PostboxStatePtr->Imports.KeQueryInterruptTime = PostboxRva(g_KeQueryInterruptTime_Raw);
 
     g_KeInitializeTimerEx_Raw = 0;
@@ -4583,9 +4576,6 @@ bool PostboxStart(const PostboxConfig* Config)
 #ifdef POSTBOX_KEEP_THREAD_SPOOF
     g_PsCreateSystemThread_Raw = 0;
     g_ZwClose_Raw = 0;
-#endif
-#ifdef POSTBOX_KEEP_THREAD_SPOOF
-    g_PsLookupThreadByThreadId_Raw = 0;
 #endif
     g_KeQueryInterruptTime_Raw = 0;
 
@@ -5279,9 +5269,6 @@ bool VerifyPostboxResolveNames()
         {"MmAllocateIndependentPages", I.MmAllocateIndependentPages},
         {"MmSetPageProtection", I.MmSetPageProtection},
         {"MmFreeIndependentPages", I.MmFreeIndependentPages},
-#ifdef POSTBOX_KEEP_THREAD_SPOOF
-        {"PsLookupThreadByThreadId", I.PsLookupThreadByThreadId},
-#endif
         {"KeQueryInterruptTimePrecise", I.KeQueryInterruptTime},
         {"KeStackAttachProcess", I.KeStackAttachProcess},
         {"KeUnstackDetachProcess", I.KeUnstackDetachProcess},
