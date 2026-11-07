@@ -942,8 +942,11 @@ int PostboxClientMain(int argc, char** argv)
     return S.Status == 0 ? 0 : 1;
 }
 
-// Process entry point for the client binary.
+// Process entry point for the client binary. The CMake Postbox-only build
+// supplies main() in PostboxOnly.cpp, so it defines POSTBOX_ONLY_BUILD.
+#ifndef POSTBOX_ONLY_BUILD
 int main(int argc, char** argv)
 {
     return PostboxClientMain(argc, argv);
 }
+#endif
