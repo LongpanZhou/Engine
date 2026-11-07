@@ -2224,15 +2224,18 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout, bool FlushAllC
     // importing them (and without a __imp_ IAT slot in the mapped image).
     MemSetPreStartNtoskrnl(L.NtoskrnlBase);
 
-    // Resolve KeIpiGenericCall before the PTE walk: the global flush needs it.
-    // Keep it in a local, not .data, so the image has no routine pointer there.
+    // Resolve KeIpiGenericCall only when a global flush is requested. Keep it in
+    // a local, not .data, so the image has no routine pointer there.
     address IpiGenericCall = 0;
-    if (!PostboxResolve(&IpiGenericCall))
+    if (!VerifyOnly || FlushAllCpus)
     {
-        print(ERROR("Postbox: resolve failed before image protection"));
-        if (PostboxStartFailure < 100)
-            PostboxStartFailure = 22;
-        return false;
+        if (!PostboxResolve(&IpiGenericCall))
+        {
+            print(ERROR("Postbox: resolve failed before image protection"));
+            if (PostboxStartFailure < 100)
+                PostboxStartFailure = 22;
+            return false;
+        }
     }
 
     const address ImageBase = address((uint64_t) (uintptr_t) &__ImageBase);
@@ -2349,7 +2352,9 @@ bool ProtectImageSections(const PostboxConfig* Config)
         PostboxStartFailure = 20;
         return false;
     }
-    return ProtectImageSectionsLayout(&Config->Layout);
+    // E4: the loader applies the final section protections before entry. Verify
+    // them on the entry CPU; do not rewrite image PTEs or broadcast a global IPI.
+    return ProtectImageSectionsLayout(&Config->Layout, false, true);
 }
 
 static void PostboxPoll();
