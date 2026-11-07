@@ -16,6 +16,10 @@ if(MSVC)
     target_compile_definitions(PostboxClient PRIVATE NMI_PROBE POSTBOX_ONLY_BUILD)
 
     if(MINI_CRT)
+        foreach(_Cfg CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE
+                     CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
+            string(REPLACE "/EHsc" "" ${_Cfg} "${${_Cfg}}")
+        endforeach()
         target_sources(PostboxClient PRIVATE
             ../../mapload/controller/mini_crt.cpp
             ../../mapload/controller/mini_crt_imports.cpp
