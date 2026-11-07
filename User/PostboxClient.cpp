@@ -12,7 +12,17 @@
 #include "../Common/Postbox.h"
 #include "../Common/PostboxCrypto.h"
 #include "../../mapload/controller/inhouse_crypto.h"
+#include "../../mapload/controller/inhouse_process.h"
 #include "pure.h"
+
+// Volatile byte wipe instead of the RtlSecureZeroMemory alias. The compiler
+// may not elide a volatile store loop, and no WinAPI/CRT symbol is referenced.
+static void WipeMemory(void* Buffer, size_t Size)
+{
+    auto* Bytes = static_cast<volatile uint8_t*>(Buffer);
+    while (Size--)
+        *Bytes++ = 0;
+}
 
 struct ClientSession
 {
@@ -30,7 +40,7 @@ struct ClientSession
     ~ClientSession()
     {
         pb::WipePostboxKeys(&Keys);
-        SecureZeroMemory(HandoffKey, sizeof(HandoffKey));
+        WipeMemory(HandoffKey, sizeof(HandoffKey));
         HandoffKeyPending = false;
         SessionId = 0;
         Nonce = 0;
@@ -86,28 +96,28 @@ static uint8_t g_Data[PostboxDataMax];
 // same-user process to enumerate or open.
 static bool CreateHandoffSection(const PostboxSectionHandoff& Handoff)
 {
-    HANDLE Section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
-                                        PAGE_READWRITE, 0, PostboxSectionBytes, nullptr);
+    HANDLE Section = mapload::inh::CreatePagefileSection(PostboxSectionBytes);
     if (!Section)
         return false;
 
-    if (!SetHandleInformation(Section, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+    if (!mapload::inh::SetHandleInherit(Section))
     {
-        CloseHandle(Section);
+        mapload::inh::CloseNtHandle(Section);
         return false;
     }
 
-    void* View = MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, PostboxSectionBytes);
+    void* View = mapload::inh::MapSection(Section, PostboxSectionBytes,
+                                          PAGE_READWRITE);
     if (!View)
     {
-        CloseHandle(Section);
+        mapload::inh::CloseNtHandle(Section);
         return false;
     }
 
     std::memcpy(View, &Handoff, sizeof(Handoff));
     g_HandoffSection = Section;
     g_HandoffView = View;
-    g_HandoffWipeAt = GetTickCount64() + HandoffKeyGraceMs;
+    g_HandoffWipeAt = mapload::inh::UpTimeMs() + HandoffKeyGraceMs;
     return true;
 }
 
@@ -120,8 +130,8 @@ static bool CreateHandoffSection(const PostboxSectionHandoff& Handoff)
 // broken console attach state, faulting 0x3B in KiRestoreDebugRegisterState/
 // KiSystemServiceExit before or around main(). The client's redirected std
 // handles (valid file or console handles under any parent) are marked
-// inheritable, added to the handle-list restriction, and passed via
-// STARTF_USESTDHANDLES so CRT init is grounded. The GUI loader needs no console;
+// inheritable, added to the handle-list restriction, and passed as the child's
+// standard handles so CRT init is grounded. The GUI loader needs no console;
 // its evidence lines reach the redirected stdout.
 static bool StartLoader(HANDLE Section, const ClientOptions& Options)
 {
@@ -147,22 +157,28 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
         return false;
     }
 
+    // The standard handles live in the PEB process parameters; reading them
+    // there is equivalent to GetStdHandle and needs no KERNEL32 import.
+    HANDLE Std[3] = {};
+    if (unsigned char* ParentParams = static_cast<unsigned char*>(
+            mapload::inh::ParentProcessParameters()))
+        std::memcpy(Std, ParentParams + 0x20, sizeof(Std));
+
+    HANDLE StdIn = nullptr;
+    HANDLE StdOut = nullptr;
+    HANDLE StdErr = nullptr;
+
 #ifndef POSTBOX_PRODUCT
-    // Gather the client's own std handles. Under cmd's `> log` redirection these are
-    // real file handles; a NULL handle falls back to the default and is safe for the
-    // GUI loader.
-    HANDLE Std[3];
-    Std[0] = GetStdHandle(STD_INPUT_HANDLE);
-    Std[1] = GetStdHandle(STD_OUTPUT_HANDLE);
-    Std[2] = GetStdHandle(STD_ERROR_HANDLE);
+    // Under cmd's `> log` redirection these are real file handles; a NULL
+    // handle falls back to the default and is safe for the GUI loader.
     bool HaveStd = true;
     for (int i = 0; i < 3; ++i)
     {
         if (Std[i])
         {
-            // cmd's redirect targets are not inheritable by default; the child link
-            // needs the flag so the handle-list entry is honoured.
-            if (!SetHandleInformation(Std[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+            // cmd's redirect targets are not inheritable by default; the child
+            // link needs the flag so the handle-list entry is honoured.
+            if (!mapload::inh::SetHandleInherit(Std[i]))
                 HaveStd = false;
         }
         else
@@ -170,87 +186,59 @@ static bool StartLoader(HANDLE Section, const ClientOptions& Options)
             HaveStd = false;
         }
     }
+    if (HaveStd)
+    {
+        StdIn = Std[0];
+        StdOut = Std[1];
+        StdErr = Std[2];
+    }
+#else
+    StdIn = Section;
+    StdOut = INVALID_HANDLE_VALUE;
+    StdErr = INVALID_HANDLE_VALUE;
 #endif
 
-    // Restrict inheritance to the handoff section plus, when valid, the std handles.
-    // Without the handle list, bInheritHandles=TRUE hands the child every inheritable
-    // handle in the client.
-    STARTUPINFOEXA Si{};
-    Si.StartupInfo.cb = sizeof(Si);
-#ifdef POSTBOX_PRODUCT
-    // The section handle travels in the inherited standard-input slot; the loader
-    // reads it with GetStdHandle(STD_INPUT_HANDLE), so no argv is needed.
-    Si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
-    Si.StartupInfo.hStdInput = Section;
-    Si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-    Si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-#endif
-    SIZE_T AttrSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 2, 0, &AttrSize);
-    alignas(16) uint8_t AttrBuf[256] = {};
-    if (AttrSize == 0 || AttrSize > sizeof(AttrBuf))
-    {
-        PB_PRINTF("postbox: attribute-list sizing failed\n");
-        return false;
-    }
-    Si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(AttrBuf);
-    if (!InitializeProcThreadAttributeList(Si.lpAttributeList, 2, 0, &AttrSize))
-    {
-        PB_PRINTF("postbox: attribute-list init failed, error %lu\n", GetLastError());
-        return false;
-    }
+    // Restrict inheritance to the handoff section plus, when valid, the std
+    // handles. Without the handle list, inherited-handle creation hands the
+    // child every inheritable handle in the client.
     HANDLE Inherit[4] = { Section, nullptr, nullptr, nullptr };
-    DWORD InheritCount = 1;
+    uint32_t InheritCount = 1;
 #ifndef POSTBOX_PRODUCT
     if (HaveStd)
     {
-        Si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
-        Si.StartupInfo.hStdInput = Std[0];
-        Si.StartupInfo.hStdOutput = Std[1];
-        Si.StartupInfo.hStdError = Std[2];
         InheritCount = 4;   // section + the three std handles
         for (int i = 0; i < 3; ++i)
             Inherit[1 + i] = Std[i];
     }
 #endif
-    if (!UpdateProcThreadAttribute(Si.lpAttributeList, 0,
-                                   PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   Inherit, InheritCount * sizeof(Inherit[0]),
-                                   nullptr, nullptr))
+
+    HANDLE ChildProcess = nullptr;
+    HANDLE ChildThread = nullptr;
+    uint32_t ChildPid = 0;
+    mapload::inh::InhStatus CreateStatus = 0;
+    if (!mapload::inh::CreateProcessWithHandleList(
+            Options.LoaderPath, CommandLine, Inherit, InheritCount,
+            StdIn, StdOut, StdErr, &ChildProcess, &ChildThread, &ChildPid,
+            &CreateStatus))
     {
-        PB_PRINTF("postbox: handle-list setup failed, error %lu\n", GetLastError());
-        DeleteProcThreadAttributeList(Si.lpAttributeList);
+        PB_PRINTF("postbox: in-house process creation(%s) failed, status 0x%X\n",
+                    Options.LoaderPath, static_cast<unsigned>(CreateStatus));
         return false;
     }
+    (void) ChildPid;
 
-    PROCESS_INFORMATION Pi{};
-    DWORD CreateFlags = EXTENDED_STARTUPINFO_PRESENT;
-#ifdef POSTBOX_PRODUCT
-    CreateFlags |= CREATE_NO_WINDOW;   // no console flash from the console loader
-#endif
-    const BOOL Created = CreateProcessA(
-        nullptr, CommandLine, nullptr, nullptr, TRUE, CreateFlags,
-        nullptr, nullptr, &Si.StartupInfo, &Pi);
-    DeleteProcThreadAttributeList(Si.lpAttributeList);
-    if (!Created)
-    {
-        PB_PRINTF("postbox: CreateProcess(%s) failed, error %lu\n",
-                    Options.LoaderPath, GetLastError());
-        return false;
-    }
-
-    CloseHandle(Pi.hThread);
-    g_LoaderProcess = Pi.hProcess;
+    mapload::inh::CloseNtHandle(ChildThread);
+    g_LoaderProcess = ChildProcess;
     return true;
 }
 
 static void WipeHandoffSection(ClientSession& S)
 {
-    SecureZeroMemory(S.HandoffKey, sizeof(S.HandoffKey));
+    WipeMemory(S.HandoffKey, sizeof(S.HandoffKey));
     S.HandoffKeyPending = false;
     g_HandoffPublishedAt = 0;
     if (g_HandoffView)
-        SecureZeroMemory(g_HandoffView, PostboxSectionBytes);
+        WipeMemory(g_HandoffView, PostboxSectionBytes);
 }
 
 // Publish the master key only after the loader has finished provider/map work
@@ -279,9 +267,9 @@ static void PublishHandoffKey(ClientSession& S)
     std::memcpy(Handoff->Key, S.HandoffKey, sizeof(Handoff->Key));
     MemoryBarrier();
     Handoff->Reserved = PostboxSectionStateKeyReady;
-    SecureZeroMemory(S.HandoffKey, sizeof(S.HandoffKey));
+    WipeMemory(S.HandoffKey, sizeof(S.HandoffKey));
     S.HandoffKeyPending = false;
-    g_HandoffPublishedAt = GetTickCount64();
+    g_HandoffPublishedAt = mapload::inh::UpTimeMs();
     PB_PRINTF("handoff: key published after loader-ready\n");
     PB_FLUSH();
 }
@@ -301,10 +289,10 @@ static void ExpireHandoffSection(ClientSession& S)
         // not leave it resident until the 60 s grace.
         if (Handoff->Reserved != PostboxSectionStateConsumed &&
             g_HandoffPublishedAt != 0 &&
-            GetTickCount64() - g_HandoffPublishedAt > 1000)
+            mapload::inh::UpTimeMs() - g_HandoffPublishedAt > 1000)
             WipeHandoffSection(S);
     }
-    if (g_HandoffView && GetTickCount64() >= g_HandoffWipeAt)
+    if (g_HandoffView && mapload::inh::UpTimeMs() >= g_HandoffWipeAt)
         WipeHandoffSection(S);
 }
 
@@ -313,12 +301,12 @@ static void CloseHandoffSection(ClientSession& S)
     WipeHandoffSection(S);
     if (g_HandoffView)
     {
-        UnmapViewOfFile(g_HandoffView);
+        mapload::inh::UnmapSection(g_HandoffView);
         g_HandoffView = nullptr;
     }
     if (g_HandoffSection)
     {
-        CloseHandle(g_HandoffSection);
+        mapload::inh::CloseNtHandle(g_HandoffSection);
         g_HandoffSection = nullptr;
     }
 }
@@ -355,10 +343,10 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
     std::memcpy(Header, &Req, sizeof(Req));
     MemoryBarrier();
     if (g_Event)
-        SetEvent(g_Event);
+        mapload::inh::SetEvent(g_Event);
 
-    const ULONGLONG Deadline = GetTickCount64() + TimeoutMs;
-    while (GetTickCount64() < Deadline)
+    const ULONGLONG Deadline = mapload::inh::UpTimeMs() + TimeoutMs;
+    while (mapload::inh::UpTimeMs() < Deadline)
     {
         ExpireHandoffSection(S);
 
@@ -368,13 +356,13 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
         if (!pb::OpenRequestHeader(reinterpret_cast<uint8_t*>(&Resp), S.Keys,
                                    S.SessionId, Nonce))
         {
-            Sleep(1);
+            mapload::inh::SleepMs(1);
             continue;
         }
         if (Resp.Ack != Seq || Resp.Nonce != Nonce ||
             Resp.SessionId != S.SessionId)
         {
-            Sleep(1);
+            mapload::inh::SleepMs(1);
             continue;
         }
 
@@ -387,7 +375,7 @@ static bool Submit(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
                            ResponseBodyLen);
         if (!pb::Mac128Equal(ResponseTag, Sealed.Mac))
         {
-            Sleep(1);
+            mapload::inh::SleepMs(1);
             continue;
         }
 
@@ -416,7 +404,7 @@ static void StopBestEffort(PostboxHeader* Header, uint8_t* Data, ClientSession& 
 static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
                         uint32_t HoldMs, uint32_t HoldPingMs)
 {
-    const ULONGLONG Deadline = GetTickCount64() + HoldMs;
+    const ULONGLONG Deadline = mapload::inh::UpTimeMs() + HoldMs;
 
     if (HoldPingMs != 0)
     {
@@ -425,7 +413,7 @@ static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
         PB_FLUSH();
         for (;;)
         {
-            if (GetTickCount64() >= Deadline)
+            if (mapload::inh::UpTimeMs() >= Deadline)
                 break;
             if (!Submit(Header, Data, S, pb_ping, 0, 0, 1000))
             {
@@ -440,11 +428,11 @@ static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
                 return false;
             }
 
-            const ULONGLONG Now = GetTickCount64();
+            const ULONGLONG Now = mapload::inh::UpTimeMs();
             if (Now >= Deadline)
                 break;
             const ULONGLONG Remaining = Deadline - Now;
-            Sleep(static_cast<DWORD>(Remaining < HoldPingMs ? Remaining : HoldPingMs));
+            mapload::inh::SleepMs(static_cast<uint32_t>(Remaining < HoldPingMs ? Remaining : HoldPingMs));
         }
         PB_PRINTF("hold: done\n");
         PB_FLUSH();
@@ -453,7 +441,7 @@ static bool HoldSession(PostboxHeader* Header, uint8_t* Data, ClientSession& S,
 
     PB_PRINTF("hold: %u ms\n", static_cast<unsigned>(HoldMs));
     PB_FLUSH();
-    Sleep(HoldMs);
+    mapload::inh::SleepMs(HoldMs);
     return true;
 }
 
@@ -482,7 +470,7 @@ int PostboxClientMain(int argc, char** argv)
     std::memset(Data, 0, sizeof(g_Data));
 
     ClientSession S{};
-    S.Pid = GetCurrentProcessId();
+    S.Pid = mapload::inh::CurrentProcessId();
 
     uint8_t Master[32] = {};
     uint64_t SessionId = 0;
@@ -493,14 +481,14 @@ int PostboxClientMain(int argc, char** argv)
         return 1;
     }
 
-    FILETIME CreateTime{}, ExitTime{}, KernelTime{}, UserTime{};
-    if (!GetProcessTimes(GetCurrentProcess(), &CreateTime, &ExitTime, &KernelTime, &UserTime))
+    uint64_t CreateTime64 = 0;
+    if (!mapload::inh::QueryProcessCreateTime(mapload::inh::CurrentProcessHandle(),
+                                              &CreateTime64))
     {
-        PB_PRINTF("postbox: GetProcessTimes failed, error %lu\n", GetLastError());
+        PB_PRINTF("postbox: GetProcessTimes failed, error %lu\n",
+                    mapload::inh::LastErrorValue());
         return 1;
     }
-    const uint64_t CreateTime64 =
-        (static_cast<uint64_t>(CreateTime.dwHighDateTime) << 32) | CreateTime.dwLowDateTime;
 
     // Publish the bootstrap record in one unnamed pagefile-backed section before
     // spawning the loader. The mailbox body stays zeroed: there is no PBX1
@@ -518,18 +506,19 @@ int PostboxClientMain(int argc, char** argv)
 
     if (!CreateHandoffSection(Handoff))
     {
-        SecureZeroMemory(&Handoff, sizeof(Handoff));
-        SecureZeroMemory(S.HandoffKey, sizeof(S.HandoffKey));
+        WipeMemory(&Handoff, sizeof(Handoff));
+        WipeMemory(S.HandoffKey, sizeof(S.HandoffKey));
         S.HandoffKeyPending = false;
-        SecureZeroMemory(Master, sizeof(Master));
-        PB_PRINTF("postbox: handoff section creation failed, error %lu\n", GetLastError());
+        WipeMemory(Master, sizeof(Master));
+        PB_PRINTF("postbox: handoff section creation failed, error %lu\n",
+                    mapload::inh::LastErrorValue());
         return 1;
     }
-    SecureZeroMemory(&Handoff, sizeof(Handoff));
+    WipeMemory(&Handoff, sizeof(Handoff));
 
     if (!StartLoader(g_HandoffSection, Options))
     {
-        SecureZeroMemory(Master, sizeof(Master));
+        WipeMemory(Master, sizeof(Master));
         CloseHandoffSection(S);
         return 1;
     }
@@ -538,8 +527,8 @@ int PostboxClientMain(int argc, char** argv)
     uint8_t MasterCopy[32];
     std::memcpy(MasterCopy, Master, sizeof(MasterCopy));
     pb::DerivePostboxKeys(&S.Keys, MasterCopy);
-    SecureZeroMemory(Master, sizeof(Master));
-    SecureZeroMemory(MasterCopy, sizeof(MasterCopy));
+    WipeMemory(Master, sizeof(Master));
+    WipeMemory(MasterCopy, sizeof(MasterCopy));
     S.SessionId = SessionId;
 
     PB_PRINTF("postbox: unnamed handoff section inherited by loader\n");
@@ -547,7 +536,7 @@ int PostboxClientMain(int argc, char** argv)
     PB_FLUSH();
 
     if (!g_Event)
-        g_Event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_Event = mapload::inh::CreateEvent(false, false);
 
     // The first ping remains in the mailbox until the driver starts, so
     // client/loader start order does not matter.
@@ -578,14 +567,16 @@ int PostboxClientMain(int argc, char** argv)
         // TerminateProcess skips the ClientSession destructor, so wipe the
         // working keys and the mailbox explicitly before the abrupt exit.
         pb::WipePostboxKeys(&S.Keys);
-        SecureZeroMemory(&g_Header, sizeof(g_Header));
-        SecureZeroMemory(g_Data, sizeof(g_Data));
+        WipeMemory(&g_Header, sizeof(g_Header));
+        WipeMemory(g_Data, sizeof(g_Data));
         // Do not leave a fixed exit code as a kill-path signature.
         uint32_t KillExit = 0;
         if (!RandomBytes(&KillExit, sizeof(KillExit)))
-            KillExit = static_cast<uint32_t>(GetTickCount());
-        TerminateProcess(GetCurrentProcess(), KillExit);
-        PB_PRINTF("kill: TerminateProcess failed, error %lu\n", GetLastError());
+            KillExit = static_cast<uint32_t>(mapload::inh::UpTimeMs());
+        mapload::inh::TerminateProcess(mapload::inh::CurrentProcessHandle(),
+                                       KillExit);
+        PB_PRINTF("kill: TerminateProcess failed, error %lu\n",
+                    mapload::inh::LastErrorValue());
         return 1;
     }
 
@@ -610,7 +601,7 @@ int PostboxClientMain(int argc, char** argv)
         StopBestEffort(Header, Data, S);
         return 1;
     }
-    SecureZeroMemory(Data, PostboxDataMax);
+    WipeMemory(Data, PostboxDataMax);
 
     x = 4242;
     std::memcpy(Data, &x, sizeof(x));
@@ -645,11 +636,12 @@ int PostboxClientMain(int argc, char** argv)
 
     // Write to a read-only user page: MmCopyVirtualMemory must return an access
     // violation instead of raising or silently modifying the page.
-    void* RoPage = VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* RoPage = mapload::inh::AllocVirtual(0x1000, PAGE_READWRITE, false);
     if (RoPage)
     {
-        DWORD OldProtect = 0;
-        VirtualProtect(RoPage, 0x1000, PAGE_READONLY, &OldProtect);
+        ULONG OldProtect = 0;
+        mapload::inh::ProtectVirtual(RoPage, 0x1000, PAGE_READONLY,
+                                     &OldProtect);
         x = 0xDEAD;
         std::memcpy(Data, &x, sizeof(x));
         if (!Submit(Header, Data, S, pb_write,
@@ -665,7 +657,7 @@ int PostboxClientMain(int argc, char** argv)
             StopBestEffort(Header, Data, S);
             return 1;
         }
-        VirtualFree(RoPage, 0, MEM_RELEASE);
+        mapload::inh::FreeVirtual(RoPage);
     }
 
     // Bulk path: exercises the full body limit and a multi-page CopyVirtualMemory.
@@ -688,7 +680,7 @@ int PostboxClientMain(int argc, char** argv)
     if (!Submit(Header, Data, S, pb_read, reinterpret_cast<uint64_t>(Bulk), sizeof(Bulk), 5000))
     {
         PB_PRINTF("bulk read: timeout or auth failure\n");
-        SecureZeroMemory(Data, PostboxDataMax);
+        WipeMemory(Data, PostboxDataMax);
         StopBestEffort(Header, Data, S);
         return 1;
     }
@@ -697,11 +689,11 @@ int PostboxClientMain(int argc, char** argv)
                 static_cast<unsigned>(S.Status), BulkOk ? 1 : 0);
     if (!BulkOk)
     {
-        SecureZeroMemory(Data, PostboxDataMax);
+        WipeMemory(Data, PostboxDataMax);
         StopBestEffort(Header, Data, S);
         return 1;
     }
-    SecureZeroMemory(Data, PostboxDataMax);
+    WipeMemory(Data, PostboxDataMax);
     } // Options.SelfTest
 #endif // POSTBOX_SELFTEST
 
@@ -745,7 +737,7 @@ int PostboxClientMain(int argc, char** argv)
                     TicksMode ? "ticks" : "handled",
                     static_cast<unsigned long long>(Count));
         PB_FLUSH();
-        SecureZeroMemory(Data, PostboxDataMax);
+        WipeMemory(Data, PostboxDataMax);
     }
 
     // NMI callback probe. The driver registers KeRegisterNmiCallback,
@@ -784,7 +776,7 @@ int PostboxClientMain(int argc, char** argv)
                         static_cast<unsigned long long>(Core.InModule));
         }
         PB_FLUSH();
-        SecureZeroMemory(Data, PostboxDataMax);
+        WipeMemory(Data, PostboxDataMax);
     }
 
     // Mapped-code window: hold the driver in its own image long enough for an
@@ -849,7 +841,7 @@ int PostboxClientMain(int argc, char** argv)
                     static_cast<unsigned long long>(St.DpcDeferredContext),
                     static_cast<unsigned long long>(St.DpcEntry));
         PB_FLUSH();
-        SecureZeroMemory(Data, PostboxDataMax);
+        WipeMemory(Data, PostboxDataMax);
     }
 #endif
 
@@ -890,7 +882,7 @@ int PostboxClientMain(int argc, char** argv)
                     static_cast<unsigned long long>(Result.RawHits),
                     static_cast<unsigned long long>(Result.RawScanned));
         PB_FLUSH();
-        SecureZeroMemory(Data, PostboxDataMax);
+        WipeMemory(Data, PostboxDataMax);
     }
 #endif
 
@@ -917,7 +909,7 @@ int PostboxClientMain(int argc, char** argv)
                         static_cast<unsigned long long>(St.Writes),
                         static_cast<unsigned long long>(St.ThreadStartSpoofed));
             PB_FLUSH();
-            SecureZeroMemory(Data, PostboxDataMax);
+            WipeMemory(Data, PostboxDataMax);
         }
     }
 #endif
@@ -931,20 +923,20 @@ int PostboxClientMain(int argc, char** argv)
                 static_cast<unsigned>(S.Status));
     if (S.Status == 0)
     {
-        SecureZeroMemory(&g_Header, sizeof(g_Header));
-        SecureZeroMemory(g_Data, sizeof(g_Data));
+        WipeMemory(&g_Header, sizeof(g_Header));
+        WipeMemory(g_Data, sizeof(g_Data));
     }
 
     // Wait for the loader to finish provider cleanup after the channel stops.
     if (g_LoaderProcess)
     {
-        WaitForSingleObject(g_LoaderProcess, 30000);
-        CloseHandle(g_LoaderProcess);
+        mapload::inh::WaitForObject(g_LoaderProcess, 30000);
+        mapload::inh::CloseNtHandle(g_LoaderProcess);
         g_LoaderProcess = nullptr;
     }
     if (g_Event)
     {
-        CloseHandle(g_Event);
+        mapload::inh::CloseNtHandle(g_Event);
         g_Event = nullptr;
     }
     return S.Status == 0 ? 0 : 1;
