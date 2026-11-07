@@ -148,6 +148,14 @@ bool AccessPhysicalMemory(address PhysicalAddress, address pBuffer, size_t Size,
 template<typename E>
 bool ReadTableEntry(address EntryPA, E &Entry)
 {
+#if defined(POSTBOX_JOB) || defined(POSTBOX_CHANNEL)
+    // The job and persistent paths translate another process's page tables. The
+    // self-map shortcut (PFN.PteAddress -> PTE_BASE) proved unreliable for those
+    // table pages, so read every table page through the physical mapping path.
+    // This is slower (one transient mapping per level) but uses the same
+    // translation that the current-process copies already validate.
+    return AccessPhysicalMemory(EntryPA, Page_4KB, Entry);
+#else
     address Mapped = GetVirtualAddress(EntryPA);
     if (Mapped)
     {
@@ -156,6 +164,7 @@ bool ReadTableEntry(address EntryPA, E &Entry)
     }
 
     return AccessPhysicalMemory(EntryPA, Page_4KB, Entry);
+#endif
 }
 
 // VA to PA walk down the page tables. False when a level is not present or a table read fails.

@@ -2299,14 +2299,21 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout, bool FlushAllC
         return false;
     }
 
-    const uint64_t End = (L.RawBase + L.AllocSize) & ~0xFFFull;
-    if (L.ImageBase < L.RawBase || L.ImageBase >= End ||
-        L.ImageBase + L.ImageSize > End)
+    const uint64_t AllocEnd = (L.RawBase + L.AllocSize) & ~0xFFFull;
+    if (L.ImageBase < L.RawBase || L.ImageBase >= AllocEnd ||
+        L.ImageBase + L.ImageSize > AllocEnd)
     {
         print(ERROR("Postbox: image layout range is invalid"));
         PostboxStartFailure = 24;
         return false;
     }
+
+    // E6: section protections apply only to the image. The loader appends the
+    // writable state/stage/shadow tail to the same allocation, and those pages
+    // must keep their RW/NX allocation state; do not verify them against the
+    // PE section map.
+    const uint64_t End =
+        (L.ImageBase + L.ImageSize + 0xFFF) & ~0xFFFull;
 
     uint32_t Pages = 0;
     for (uint64_t Va = L.ImageBase; Va < End; Va += 0x1000)
@@ -2949,16 +2956,18 @@ static bool PostboxCopy(void* MailboxProcess, address UserVa, void* Buffer,
     if (!Process && PostboxStatePtr) Process = PostboxStatePtr->Process;
     if (!Process) return false;
     const _KPROCESS* KProcess = (const _KPROCESS*) Process;
-    uint64_t Cr3Value = KProcess->UserDirectoryTableBase;
-    if (!Cr3Value) Cr3Value = KProcess->DirectoryTableBase;
+    // Translate only the client user VA through its process CR3. The stage is a
+    // loader-mapped kernel VA that is live in the current context, so copy it
+    // directly instead of requiring the same CR3 to map both sides.
+    uint64_t Cr3Value = KProcess->DirectoryTableBase;
+    if (!Cr3Value) Cr3Value = KProcess->UserDirectoryTableBase;
     if (!Cr3Value) return false;
 
     const cr3 TargetCr3{Cr3Value};
-    const address Stage = address((uint64_t) (uintptr_t) Buffer);
-    const address User = address((uint64_t) UserVa);
-    if (Write)
-        return CopyVirtualMemory(Stage, TargetCr3, User, TargetCr3, (uint32_t) Size);
-    return CopyVirtualMemory(User, TargetCr3, Stage, TargetCr3, (uint32_t) Size);
+    return AccessVirtualMemory(address((uint64_t) (uintptr_t) UserVa),
+                               TargetCr3,
+                               address((uint64_t) (uintptr_t) Buffer),
+                               Size, Write);
 #else
     size_t Done = 0;
     int32_t Status;
@@ -4721,6 +4730,12 @@ static bool PostboxStartInline(const PostboxConfig* Config)
     PostboxStatePtr = (PostboxState*) (uintptr_t) StateVa;
     PostboxWipe(PostboxStatePtr, StateBytes);
     MemAdoptCaches(&PostboxStatePtr->Caches);
+
+    // The inline copy uses the in-house PA->VA self-map translators. The legacy
+    // path resolves them through PostboxResolve; inline skips that resolver, so
+    // populate both cache slots before the first mailbox access.
+    (void) GetPteBase();
+    (void) GetPfnPteAddressBase();
 
     PostboxStatePtr->MailboxVa = Config->MailboxVa;
     PostboxStatePtr->Stage = (uint8_t*) (uintptr_t) StageVa;
