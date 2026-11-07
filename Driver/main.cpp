@@ -333,3 +333,25 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     print(INFO("DriverEntry: success"));
     return win::ntstatus::success;
 }
+
+// U-19 replacement: a kernel APC can call this thunk in the loader's own
+// thread. The loader builds a KAPC in the config page, sets SystemArgument1 to
+// the PostboxConfig VA and SystemArgument2 to a status word, inserts it into
+// its current thread, and triggers APC delivery with one syscall. No kernel
+// thread, event, wait, or handle is created.
+extern "C" __declspec(dllexport) void PostboxApcBootstrap(
+    void* Apc, void** NormalRoutine, void** NormalContext,
+    void** SystemArgument1, void** SystemArgument2)
+{
+    (void) Apc;
+    if (NormalRoutine) *NormalRoutine = nullptr;
+    if (NormalContext) *NormalContext = nullptr;
+
+    auto* Config = (SystemArgument1 && *SystemArgument1)
+        ? reinterpret_cast<win::UNICODE_STRING*>(*SystemArgument1) : nullptr;
+    auto* Status = (SystemArgument2 && *SystemArgument2)
+        ? reinterpret_cast<uint32_t*>(*SystemArgument2) : nullptr;
+
+    const win::ntstatus St = DriverEntry(nullptr, Config);
+    if (Status) *Status = static_cast<uint32_t>(St);
+}
