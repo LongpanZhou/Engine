@@ -11,6 +11,8 @@
 //   * controller/config.cpp - the mapload.json reader: Parser::ParseObject
 //                         for full/defaults/unknown-keys/number-formats/
 //                         malformed cases and LoadConfig's temp-file path.
+//   * controller/inhouse_format.h - the in-house printf subset: integer,
+//                         string, pointer, width, and truncation contracts.
 //
 // Both fragments are static/anonymous inside their translation units, so the
 // fragments themselves are included. The control layer (IsHvciAllowed, Log,
@@ -23,6 +25,7 @@
 // No external framework: micro harness of CHECK() counters.
 // ---------------------------------------------------------------------------
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -46,6 +49,7 @@
 #include "../../../KernelForge/include/kforge_library.h"
 #include "../../../KernelForge/include/kforge_driver.h"
 #include "../../../mapload/controller/config.h"
+#include "../../../mapload/controller/inhouse_format.h"
 #include "../../../mapload/controller/pure.h"
 
 // --- Host stubs ----------------------------------------------------------
@@ -782,6 +786,138 @@ static void TestLoadConfigEdgeFiles()
     CHECK(!mapload::LoadConfig(f3, c3));
     CHECK(!c3.loaded);
     DeleteFileA(f3.c_str());
+}
+
+// ===========================================================================
+// 3a. controller/inhouse_format.h - in-house printf subset
+// ===========================================================================
+
+static int CallVFormat(char* out, size_t size, const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    const int result = mapload::inh::FormatV(out, size, fmt, args);
+    va_end(args);
+    return result;
+}
+
+static void TestInHouseFormat()
+{
+    char b[64];
+
+    // Plain text, %%, and the va_list core.
+    CHECK(mapload::inh::Format(b, sizeof(b), "plain") == 5);
+    CHECK(std::strcmp(b, "plain") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "100%%") == 4);
+    CHECK(std::strcmp(b, "100%") == 0);
+    CHECK(CallVFormat(b, sizeof(b), "%s=%d", "x", 7) == 3);
+    CHECK(std::strcmp(b, "x=7") == 0);
+
+    // Signed and unsigned decimal.
+    CHECK(mapload::inh::Format(b, sizeof(b), "%d", -42) == 3);
+    CHECK(std::strcmp(b, "-42") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%d", INT_MIN) == 11);
+    CHECK(std::strcmp(b, "-2147483648") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%u", UINT_MAX) == 10);
+    CHECK(std::strcmp(b, "4294967295") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%lld", LLONG_MIN) == 20);
+    CHECK(std::strcmp(b, "-9223372036854775808") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%llu", ULLONG_MAX) == 20);
+    CHECK(std::strcmp(b, "18446744073709551615") == 0);
+
+    // Hex, width, and zero padding.
+    CHECK(mapload::inh::Format(b, sizeof(b), "%x", 0xDEADBEEFu) == 8);
+    CHECK(std::strcmp(b, "deadbeef") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%X", 0xDEADBEEFu) == 8);
+    CHECK(std::strcmp(b, "DEADBEEF") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%02x", 0x05u) == 2);
+    CHECK(std::strcmp(b, "05") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%08X", 0x1234u) == 8);
+    CHECK(std::strcmp(b, "00001234") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%016llX", 0x1234ULL) == 16);
+    CHECK(std::strcmp(b, "0000000000001234") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%#x", 0x2Au) == 4);
+    CHECK(std::strcmp(b, "0x2a") == 0);
+
+    // Width and justification for integers.
+    CHECK(mapload::inh::Format(b, sizeof(b), "%5d", 42) == 5);
+    CHECK(std::strcmp(b, "   42") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%-5d|", 42) == 6);
+    CHECK(std::strcmp(b, "42   |") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%05d", -42) == 5);
+    CHECK(std::strcmp(b, "-0042") == 0);
+
+    // Strings and precision.
+    CHECK(mapload::inh::Format(b, sizeof(b), "%s", "abc") == 3);
+    CHECK(std::strcmp(b, "abc") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%s", (const char*)nullptr) == 6);
+    CHECK(std::strcmp(b, "(null)") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%5s", "ab") == 5);
+    CHECK(std::strcmp(b, "   ab") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%-5s|", "cd") == 6);
+    CHECK(std::strcmp(b, "cd   |") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%.8s", "0123456789") == 8);
+    CHECK(std::strcmp(b, "01234567") == 0);
+
+    // size_t and pointer conversions.
+    CHECK(mapload::inh::Format(b, sizeof(b), "%zu",
+                               static_cast<size_t>(0x1122334455667788ULL)) == 19);
+    CHECK(std::strcmp(b, "1234605616436508552") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%p",
+                               reinterpret_cast<void*>(
+                                   static_cast<uintptr_t>(0xDEADBEEF))) == 16);
+    CHECK(std::strcmp(b, "00000000DEADBEEF") == 0);
+    CHECK(mapload::inh::Format(b, sizeof(b), "%p",
+                               static_cast<void*>(nullptr)) == 16);
+    CHECK(std::strcmp(b, "0000000000000000") == 0);
+
+    // Working-buffer truncation contracts.
+    char small[5];
+    CHECK(mapload::inh::Format(small, sizeof(small), "abcdef") == 6);
+    CHECK(std::strcmp(small, "abcd") == 0);
+    CHECK(mapload::inh::FormatS(small, sizeof(small), "abcdef") == -1);
+    CHECK(small[0] == '\0');
+    CHECK(mapload::inh::FormatTruncate(small, sizeof(small), "abcdef") == -1);
+    CHECK(std::strcmp(small, "abcd") == 0);
+    CHECK(mapload::inh::FormatTruncate(small, sizeof(small), "abcd") == 4);
+    CHECK(std::strcmp(small, "abcd") == 0);
+
+    // Exact config.cpp error prefix.
+    char where[64];
+    CHECK(mapload::inh::FormatS(where, sizeof(where),
+                                "line %d, col %d: ", 12, 34) == 17);
+    CHECK(std::strcmp(where, "line 12, col 34: ") == 0);
+    CHECK(std::string(where) + "expected ':'" ==
+          "line 12, col 34: expected ':'");
+
+    // Exact provider hash loop and path joins from table.cpp.
+    const uint8_t digest[] = { 0x00, 0x0f, 0xa5, 0xff };
+    char actual[9] = {};
+    for (uint32_t i = 0; i < 4; ++i)
+        CHECK(mapload::inh::FormatS(actual + 2 * i, 3, "%02x", digest[i]) == 2);
+    CHECK(std::strcmp(actual, "000fa5ff") == 0);
+
+    char path[MAX_PATH];
+    CHECK(mapload::inh::FormatS(path, sizeof(path), "%s\\%s",
+                                "C:\\drivers", "reader.sys") > 0);
+    CHECK(std::strcmp(path, "C:\\drivers\\reader.sys") == 0);
+    CHECK(mapload::inh::FormatS(path, sizeof(path),
+                                "%s\\mapload\\providers\\%s",
+                                "C:\\Program Files", "a.sys") > 0);
+    CHECK(std::strcmp(path, "C:\\Program Files\\mapload\\providers\\a.sys") == 0);
+
+    // Exact _snprintf_s(_TRUNCATE) contract from the staging-prefix check.
+    char providers[12];
+    CHECK(mapload::inh::FormatTruncate(providers, sizeof(providers),
+                                       "%s\\mapload\\providers\\",
+                                       "C:\\ProgramFiles") == -1);
+    CHECK(std::strcmp(providers, "C:\\ProgramF") == 0);
+
+    char providersFull[64];
+    CHECK(mapload::inh::FormatTruncate(providersFull, sizeof(providersFull),
+                                       "%s\\mapload\\providers\\",
+                                       "C:\\PF") == 24);
+    CHECK(std::strcmp(providersFull, "C:\\PF\\mapload\\providers\\") == 0);
 }
 
 // ===========================================================================
@@ -1582,6 +1718,7 @@ static void RunMaploadUnitTests()
     TestLoadConfigTempFile();
     TestLoadConfigEdgeFiles();
     TestLoadConfigDefaultSearchOrder();
+    TestInHouseFormat();
 
     TestIsAbsolutePathAndJoin();
     TestPostboxSectionHandoffValid();
