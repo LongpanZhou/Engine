@@ -154,15 +154,6 @@ extern "C" {
         std::memset(d, Val, Size);
         return Dst;
     }
-    static PVOID KfAllocIndependentPages(SIZE_T Size)
-    {
-        return reinterpret_cast<PVOID>(g_Heap.Alloc(Size));
-    }
-    static BOOL KfFreeIndependentPages(PVOID Addr, SIZE_T)
-    {
-        g_Heap.Free(reinterpret_cast<uint64_t>(Addr));
-        return TRUE;
-    }
     static BOOL DriverInit(void) { return FALSE; }
     static BOOL DriverUninit(void) { return FALSE; }
     static BOOL DriverMemRead(PVOID Addr, PVOID Data, DWORD_PTR Size)
@@ -180,6 +171,31 @@ extern "C" {
         return TRUE;
     }
 }
+
+// Product-path stubs: map.cpp uses the in-house kmap layer, mapped onto the
+// same fake kernel heap.
+namespace mapload { namespace kmap {
+bool Alloc(size_t size, void** user, uint64_t* kva)
+{
+    if (!size || !user || !kva) return false;
+    const uint64_t Base = g_Heap.Alloc(size);
+    void* Host = g_Heap.Translate(Base, size);
+    if (!Host) return false;
+    *user = Host;
+    *kva = Base;
+    return true;
+}
+bool Write(uint64_t kva, const void* data, size_t size)
+{
+    auto* d = g_Heap.Translate(kva, size);
+    if (!d || !data) return false;
+    std::memcpy(d, data, size);
+    return true;
+}
+bool Protect(uint64_t, size_t, uint32_t) { return true; }
+bool Free(uint64_t kva) { g_Heap.Free(kva); return true; }
+bool IsMapped(uint64_t kva) { return g_Heap.Translate(kva, 1) != nullptr; }
+} } // namespace mapload::kmap
 
 // Deliberately no `_strtoui64` remap: the MSVC C++ runtime provides it natively
 // (and mapload already compiles cleanly there).
@@ -925,34 +941,10 @@ static void TestInHouseFormat()
 // ===========================================================================
 
 // A complete PE32+ image for MapImage: headers, .text (DIR64 target + one
-// ntoskrnl import), .reloc (one DIR64), .pdata (nonzero), .rdata (ROT1 table).
+// ntoskrnl import), .reloc (one DIR64), .pdata (nonzero), .rdata (zero-filled).
 // Layout:
 //   file 0x000..0x400 headers, .text raw @0x400, .reloc @0x600, .pdata @0x800,
 //   .rdata @0xA00; SizeOfImage 0x3000, SizeOfHeaders 0x400, entry 0x1000.
-// ROT1-encode a name into one 40-byte table slot (c -> c+1, NUL-padded).
-static void PutRot1Name(std::vector<uint8_t>& f, size_t off, const char* plain)
-{
-    const size_t n = strlen(plain);
-    for (size_t i = 0; i < n && i < 39; ++i)
-        f[off + i] = static_cast<uint8_t>(plain[i] + 1);
-}
-
-// 11-slot ROT1 table shared by the MapImage fixture and FindRot1Table.
-// The scan needle (ROT1 of "KeInitialize") is in slot 10.
-static const char* const kRot1Names[11] = {
-    "KeQueryActiveProcessors",
-    "KeSetSystemAffinityThreadEx",
-    "KeRevertToUserAffinityThreadEx",
-    "KeGetCurrentProcessorNumberEx",
-    "KeStallExecutionProcessor",
-    "MmMapIoSpace",
-    "MmUnmapIoSpace",
-    "KeQueryActiveProcessorCountEx",
-    "HalSendNMI",
-    "KeInitializeAffinityEx",
-    "KeAddProcessorAffinityEx",
-};
-
 static std::vector<uint8_t> BuildMapImagePe()
 {
     std::vector<uint8_t> f(0xC00, 0);
@@ -1032,12 +1024,6 @@ static std::vector<uint8_t> BuildMapImagePe()
     // .pdata: nonzero payload that StripPdata must zero
     memset(f.data() + 0x800, 0xAA, 0x100);
 
-    // .rdata: an 11-slot ROT1 table (40-byte slots). The scan needle is the
-    // ROT1 of "KeInitialize", which is the 10th entry; the fixed scan must
-    // anchor at slot 0 and report all 11 slots (440 bytes), not 2 (80 bytes).
-    for (uint32_t i = 0; i < 11; ++i)
-        PutRot1Name(f, 0xA00 + i * 40, kRot1Names[i]);
-
     return f;
 }
 
@@ -1049,18 +1035,14 @@ static void TestMapImageEndToEnd()
     // allocation and outAllocationBase stays the KfHeapAlloc return.
     g_Heap.Blocks.clear();
     g_Heap.Next = 0xFFFFF80000000123ull;
-    uint64_t base = 0, entry = 0, allocBase = 0, allocSize = 0, rot1Rva = 0;
-    uint32_t rot1Size = 0;
-    bool independent = true;
+    uint64_t base = 0, entry = 0, allocBase = 0, allocSize = 0;
 
     CHECK(mapload::mapper::MapImage(file, &base, &entry, true, &allocBase, &allocSize,
-                                    true, false, &independent, &rot1Rva, &rot1Size));
+                                    true, false, nullptr));
     CHECK(entry == 0x1000);
     CHECK(allocBase == 0xFFFFF80000000123ull);
     CHECK(base == 0xFFFFF80000001000ull);        // rounded up inside the block
     CHECK(allocSize >= 0x3000 + 0xFFF);
-    CHECK(!independent);
-    CHECK(rot1Rva == 0x2A00 && rot1Size == 440);
 
     auto* pub = g_Heap.Translate(base, 0x3000);
     CHECK(pub != nullptr);
@@ -1086,11 +1068,11 @@ static void TestMapImageEndToEnd()
         CHECK(AllBytesZero(pub + 0x2800, 0x100));   // StripPdata = true
     }
 
-    // Unaligned mode (MAPPED_SAFE payloads): raw base used as-is; .pdata kept.
+    // Unaligned mode (pool-backed payloads): raw base used as-is; .pdata kept.
     g_Heap.Blocks.clear();
     g_Heap.Next = 0xFFFFF80000000201ull;
     CHECK(mapload::mapper::MapImage(file, &base, &entry, false, &allocBase, &allocSize,
-                                    false, false, &independent, &rot1Rva, &rot1Size));
+                                    false, false, nullptr));
     CHECK(base == 0xFFFFF80000000201ull);
     pub = g_Heap.Translate(base, 0x3000);
     CHECK(pub != nullptr);
@@ -1099,12 +1081,11 @@ static void TestMapImageEndToEnd()
         CHECK(AnyByteNonZero(pub + 0x2800, 0x100));
     }
 
-    // Independent pages: allocated through KfAllocIndependentPages, base as-is.
+    // Global-PTE mapping: kmap-backed, base as-is.
     g_Heap.Blocks.clear();
     g_Heap.Next = 0xFFFFF80000000333ull;
     CHECK(mapload::mapper::MapImage(file, &base, &entry, true, &allocBase, &allocSize,
-                                    true, true, &independent, &rot1Rva, &rot1Size));
-    CHECK(independent);
+                                    true, true, nullptr));
     CHECK(base == 0xFFFFF80000000333ull);
 }
 
@@ -1112,9 +1093,8 @@ static void TestMapImageValidation()
 {
     auto Rejects = [](const std::vector<uint8_t>& image) {
         uint64_t base = 0, entry = 0;
-        bool independent = false;
-        return !mapload::mapper::MapImage(image, &base, &entry, true, nullptr, nullptr,
-                                          false, false, &independent, nullptr, nullptr);
+                return !mapload::mapper::MapImage(image, &base, &entry, true, nullptr, nullptr,
+                                          false, false, nullptr);
     };
 
     std::vector<uint8_t> tiny(0x10, 0);
@@ -1248,46 +1228,6 @@ static void TestIsAbsolutePathAndJoin()
     CHECK(mapload::JoinPath("C:\\root\\", "a") == "C:\\root\\\\a");
 }
 
-static void TestPostboxSectionHandoffValid()
-{
-    PostboxSectionHandoff h{};
-    h.Magic = PostboxSectionHandoffMagic;
-    h.Version = PostboxSectionHandoffVersion;
-    h.Pid = 1;
-    h.MailboxVa = 0x10000;
-    h.SessionId = 1;
-    h.CreateTime = 1;
-    CHECK(mapload::PostboxSectionHandoffValid(h));
-
-    h.Magic = 0;
-    CHECK(!mapload::PostboxSectionHandoffValid(h));
-    h.Magic = PostboxSectionHandoffMagic;
-
-    h.Version = PostboxSectionHandoffVersion + 1;
-    CHECK(!mapload::PostboxSectionHandoffValid(h));
-    h.Version = PostboxSectionHandoffVersion;
-
-    h.Pid = 0;
-    CHECK(!mapload::PostboxSectionHandoffValid(h));
-    h.Pid = 1;
-
-    h.SessionId = 0;
-    CHECK(!mapload::PostboxSectionHandoffValid(h));
-    h.SessionId = 1;
-
-    h.CreateTime = 0;
-    CHECK(!mapload::PostboxSectionHandoffValid(h));
-    h.CreateTime = 1;
-
-    h.MailboxVa = 0x10004;                     // not 8-byte aligned
-    CHECK(!mapload::PostboxSectionHandoffValid(h));
-
-    h.MailboxVa = mapload::kPostboxUserLimit - PostboxBytes;   // exact edge
-    CHECK(mapload::PostboxSectionHandoffValid(h));
-    h.MailboxVa = mapload::kPostboxUserLimit - PostboxBytes + 8;
-    CHECK(!mapload::PostboxSectionHandoffValid(h));
-}
-
 static void TestParseU64Arg()
 {
     uint64_t v = 0;
@@ -1334,21 +1274,12 @@ static void TestPostboxHash()
 static void TestResolveDriverPath()
 {
     const std::string root = "C:\\repo";
-    CHECK(mapload::ResolveDriverPath("C:\\cli.sys", false, root, "", false, false)
+    CHECK(mapload::ResolveDriverPath("C:\\cli.sys", root, "")
           == "C:\\cli.sys");
-    CHECK(mapload::ResolveDriverPath("", true, root, "cfg\\D.sys", false, false)
-          == "C:\\repo\\Engine-ci\\Driver\\build-postbox-release\\Driver.sys");
-    CHECK(mapload::ResolveDriverPath("", false, root, "cfg\\D.sys", false, false)
+    CHECK(mapload::ResolveDriverPath("", root, "cfg\\D.sys")
           == "C:\\repo\\cfg\\D.sys");
-    CHECK(mapload::ResolveDriverPath("", false, root, "", true, false)
-          == "C:\\repo\\Engine-ci\\Driver\\build-nohook-release\\Driver.sys");
-    CHECK(mapload::ResolveDriverPath("", false, root, "", false, true)
-          == "C:\\repo\\Engine-ci\\Driver\\build-nohook-debug\\Driver.sys");
-    CHECK(mapload::ResolveDriverPath("", false, root, "", false, false)
-          == "C:\\repo\\Engine-ci\\Driver\\build\\Driver.sys");
-    // the CLI override wins even when a postbox default exists
-    CHECK(mapload::ResolveDriverPath("D:\\x.sys", true, root, "cfg", true, true)
-          == "D:\\x.sys");
+    CHECK(mapload::ResolveDriverPath("", root, "")
+          == "C:\\repo\\Engine-ci\\Driver\\build-postbox-job-only\\Driver.sys");
 }
 
 static void TestFillPostboxImageLayout()
@@ -1411,53 +1342,8 @@ static void TestWorkspaceRootWalk()
 }
 
 // ===========================================================================
-// 5. controller/pure.h - ROT1 table head, page protection, section zeroing,
-//    image/config-page teardown
+// 5. controller/pure.h - section zeroing and image layout helpers
 // ===========================================================================
-
-static void TestFindRot1Table()
-{
-    // The needle is ROT1("KeInitialize") and sits in the 10th slot; the scan
-    // must anchor at the table head and report all 11 slots.
-    std::vector<uint8_t> buf(0x400, 0);
-    for (uint32_t i = 0; i < 11; ++i)
-        PutRot1Name(buf, 0x100 + i * 40, kRot1Names[i]);
-
-    uint64_t rva = 0xDEAD;
-    uint32_t size = 0xDEAD;
-    CHECK(mapload::FindRot1Table(buf.data(), buf.size(), &rva, &size));
-    CHECK(rva == 0x100);
-    CHECK(size == 440);
-
-    // no needle -> false and outputs zeroed
-    std::vector<uint8_t> none(0x400, 0xAA);
-    rva = 0xDEAD;
-    size = 0xDEAD;
-    CHECK(!mapload::FindRot1Table(none.data(), none.size(), &rva, &size));
-    CHECK(rva == 0 && size == 0);
-
-    // a lone needle + successor (legacy 2-slot table) still reports just those
-    // slots when the preceding 40 bytes are not a valid name
-    std::vector<uint8_t> shortTable(0x400, 0);
-    shortTable[0x1D8] = 0x01;                 // non-printable guard before the table
-    PutRot1Name(shortTable, 0x200, "KeInitializeAffinityEx");
-    PutRot1Name(shortTable, 0x228, "KeAddProcessorAffinityEx");
-    rva = 0xDEAD;
-    size = 0xDEAD;
-    CHECK(mapload::FindRot1Table(shortTable.data(), shortTable.size(), &rva, &size));
-    CHECK(rva == 0x200 && size == 80);
-
-    // null image / null outputs are safe
-    CHECK(!mapload::FindRot1Table(nullptr, 0, nullptr, nullptr));
-}
-
-static void TestPostboxPageProtection()
-{
-    CHECK(mapload::PostboxPageProtection(PostboxPageRx) == PAGE_EXECUTE_READ);
-    CHECK(mapload::PostboxPageProtection(PostboxPageRwNx) == PAGE_READWRITE);
-    CHECK(mapload::PostboxPageProtection(PostboxPageRNx) == PAGE_READONLY);
-    CHECK(mapload::PostboxPageProtection(0xFF) == PAGE_READONLY);
-}
 
 static void TestZeroSectionByName()
 {
@@ -1511,187 +1397,6 @@ static void TestZeroSectionByName()
           == 0x10);
 }
 
-struct FreeRecorder
-{
-    int Writes = 0, Sets = 0, FreeIndep = 0, FreePool = 0, Logs = 0;
-    uint64_t WriteBase = 0, SetBase = 0, FreeIndepBase = 0, FreePoolBase = 0;
-    size_t WriteSize = 0, SetSize = 0, FreeIndepSize = 0;
-    bool WriteAllZero = true;
-    bool WriteOk = true;
-    bool SetOk = true;
-};
-
-static void TestFreeMappedImageZeroed()
-{
-    auto run = [](FreeRecorder& r, uint64_t base, uint64_t size, bool independent) {
-        mapload::FreeMappedImageZeroed(
-            base, size, independent,
-            [&r](uint64_t b, const void* d, size_t s) {
-                ++r.Writes; r.WriteBase = b; r.WriteSize = s;
-                r.WriteAllZero = AllBytesZero(d, s) && r.WriteAllZero;
-                return r.WriteOk;
-            },
-            [&r](uint64_t b, size_t s) {
-                ++r.Sets; r.SetBase = b; r.SetSize = s;
-                return r.SetOk;
-            },
-            [&r](uint64_t b, size_t s) {
-                ++r.FreeIndep; r.FreeIndepBase = b; r.FreeIndepSize = s;
-            },
-            [&r](uint64_t b) { ++r.FreePool; r.FreePoolBase = b; },
-            [&r](const char*) { ++r.Logs; });
-    };
-
-    {
-        FreeRecorder r;
-        run(r, 0x1000, 0x2000, true);
-        CHECK(r.Writes == 1 && r.WriteBase == 0x1000 && r.WriteSize == 0x2000);
-        CHECK(r.WriteAllZero);
-        CHECK(r.Sets == 0 && r.FreePool == 0);
-        CHECK(r.FreeIndep == 1 && r.FreeIndepBase == 0x1000 && r.FreeIndepSize == 0x2000);
-        CHECK(r.Logs == 0);
-    }
-    {
-        FreeRecorder r;
-        run(r, 0x2000, 0x1000, false);
-        CHECK(r.Sets == 1 && r.SetBase == 0x2000 && r.SetSize == 0x1000);
-        CHECK(r.FreePool == 1 && r.FreePoolBase == 0x2000);
-        CHECK(r.Writes == 0 && r.FreeIndep == 0);
-        CHECK(r.Logs == 0);
-    }
-    {
-        // Base == 0 -> no calls at all
-        FreeRecorder r;
-        run(r, 0, 0x1000, false);
-        CHECK(r.Writes == 0 && r.Sets == 0 && r.FreeIndep == 0 && r.FreePool == 0);
-    }
-    {
-        // size 0 -> free without wiping
-        FreeRecorder r;
-        run(r, 0x3000, 0, true);
-        CHECK(r.Writes == 0 && r.FreeIndep == 1 && r.FreeIndepSize == 0);
-    }
-    {
-        // wipe failures still free, and log
-        FreeRecorder r;
-        r.WriteOk = false;
-        run(r, 0x4000, 0x1000, true);
-        CHECK(r.Writes == 1 && r.FreeIndep == 1 && r.Logs == 1);
-
-        FreeRecorder p;
-        p.SetOk = false;
-        run(p, 0x5000, 0x1000, false);
-        CHECK(p.Sets == 1 && p.FreePool == 1 && p.Logs == 1);
-    }
-}
-
-static void TestCreatePostboxConfigPage()
-{
-    PostboxConfig cfg{};
-    cfg.Magic = PostboxConfigMagic;
-    cfg.Version = PostboxConfigVersion;
-    cfg.Key[0] = 0x42;
-
-    struct Rec
-    {
-        int Allocs = 0, Copies = 0, Protects = 0, Frees = 0;
-        size_t AllocSize = 0, CopySize = 0, ProtectSize = 0;
-        PVOID Page = nullptr;
-        const void* CopySrc = nullptr;
-        ULONG Protect = 0;
-        bool CopyOk = true;
-        bool ProtectOk = true;
-    };
-
-    auto run = [](Rec& r, PostboxConfig& c, PVOID page) {
-        return mapload::CreatePostboxConfigPage(
-            c,
-            [&r, page](size_t s) { ++r.Allocs; r.AllocSize = s; r.Page = page; return page; },
-            [&r](PVOID p, const void* src, size_t s) {
-                ++r.Copies; r.CopySrc = src; r.CopySize = s;
-                return r.CopyOk && p == r.Page;
-            },
-            [&r](PVOID p, size_t s, ULONG prot) {
-                ++r.Protects; r.ProtectSize = s; r.Protect = prot;
-                return r.ProtectOk && p == r.Page;
-            },
-            [&r](PVOID p, size_t s) {
-                ++r.Frees; (void) s; (void) p;
-            });
-    };
-
-    {
-        Rec r;
-        const PVOID page = reinterpret_cast<PVOID>(0x5000);
-        PVOID got = run(r, cfg, page);
-        CHECK(got == page);
-        CHECK(r.Allocs == 1 && r.AllocSize == 0x1000);
-        CHECK(r.Copies == 1 && r.CopySize == sizeof(PostboxConfig));
-        CHECK(r.CopySrc == &cfg);
-        CHECK(r.Protects == 1 && r.ProtectSize == 0x1000 && r.Protect == PAGE_READWRITE);
-        CHECK(r.Frees == 0);
-    }
-    {
-        Rec r;
-        r.CopyOk = false;
-        CHECK(run(r, cfg, reinterpret_cast<PVOID>(0x5000)) == nullptr);
-        CHECK(r.Copies == 1 && r.Protects == 0 && r.Frees == 1);
-    }
-    {
-        Rec r;
-        r.ProtectOk = false;
-        CHECK(run(r, cfg, reinterpret_cast<PVOID>(0x5000)) == nullptr);
-        CHECK(r.Copies == 1 && r.Protects == 1 && r.Frees == 1);
-    }
-    {
-        Rec r;
-        CHECK(run(r, cfg, nullptr) == nullptr);
-        CHECK(r.Allocs == 1 && r.Copies == 0 && r.Protects == 0 && r.Frees == 0);
-    }
-}
-
-static void TestFreePostboxConfigPage()
-{
-    struct Rec
-    {
-        int Sets = 0, Frees = 0, Logs = 0;
-        PVOID SetPage = nullptr, FreePage = nullptr;
-        size_t SetSize = 0, FreeSize = 0;
-        bool SetOk = true;
-    };
-    auto run = [](Rec& r, PVOID page) {
-        mapload::FreePostboxConfigPage(
-            page,
-            [&r](PVOID p, size_t s) { ++r.Sets; r.SetPage = p; r.SetSize = s; return r.SetOk; },
-            [&r](PVOID p, size_t s) { ++r.Frees; r.FreePage = p; r.FreeSize = s; },
-            [&r](const char*) { ++r.Logs; });
-    };
-
-    {
-        Rec r;
-        run(r, nullptr);
-        CHECK(r.Sets == 0 && r.Frees == 0 && r.Logs == 0);
-    }
-    {
-        Rec r;
-        const PVOID page = reinterpret_cast<PVOID>(0x6000);
-        run(r, page);
-        CHECK(r.Sets == 1 && r.SetPage == page && r.SetSize == 0x1000);
-        CHECK(r.Frees == 1 && r.FreePage == page && r.FreeSize == 0x1000);
-        CHECK(r.Logs == 0);
-    }
-    {
-        Rec r;
-        r.SetOk = false;
-        run(r, reinterpret_cast<PVOID>(0x6000));
-        CHECK(r.Sets == 1 && r.Frees == 1 && r.Logs == 1);
-    }
-}
-
-// ===========================================================================
-// harness
-// ===========================================================================
-
 static void RunMaploadUnitTests()
 {
     TestRangeInImage();
@@ -1721,19 +1426,13 @@ static void RunMaploadUnitTests()
     TestInHouseFormat();
 
     TestIsAbsolutePathAndJoin();
-    TestPostboxSectionHandoffValid();
     TestParseU64Arg();
     TestPostboxHash();
     TestResolveDriverPath();
     TestFillPostboxImageLayout();
     TestWorkspaceRootWalk();
 
-    TestFindRot1Table();
-    TestPostboxPageProtection();
     TestZeroSectionByName();
-    TestFreeMappedImageZeroed();
-    TestCreatePostboxConfigPage();
-    TestFreePostboxConfigPage();
 }
 
 int main()

@@ -1,26 +1,16 @@
 // Job-only shared helpers.
 //
-// Included by main.cpp only for POSTBOX_JOB_ONLY builds. The job-only image has
-// no Postbox channel, PBOX config, mailbox, timer, DPC, work item, NMI
-// sanitizer, stack spoof, or reaper. This file supplies only:
-//   - the job import typedefs used by PostboxJob.cpp
-//   - PostboxStartFailure / PostboxWipe
-//   - the PTE protection pass (loader pre-protects; no global IPI)
-#ifdef POSTBOX_JOB_ONLY
+// Included by main.cpp for the job-only driver. The job-only image has
+// no persistent channel, mailbox, timer, DPC, work item, NMI sanitizer, stack
+// spoof, or reaper. This file supplies only:
+//   - PostboxJobFailure / PostboxWipe
+//   - the image-protection verify pass (the loader pre-protects the image)
+// The job path imports no nt exports; PostboxJob.cpp reads the current process
+// and the target process directly.
 
 #include "../Common/Postbox.h"
 
-using FnPsLookupProcessByProcessId = int32_t (*)(void*, void**);
-using FnObDereferenceObject = void (*)(void*);
-using FnPsAcquireProcessExitSynchronization = int32_t (*)(void*);
-using FnPsReleaseProcessExitSynchronization = void (*)(void*);
-using FnPsGetProcessCreateTimeQuadPart = int64_t (*)(void*);
-using FnPsGetCurrentProcess = void* (*)();
-using FnMmCopyVirtualMemory = int32_t (*)(void* SourceProcess, void* SourceAddress,
-                                          void* TargetProcess, void* TargetAddress,
-                                          size_t Size, int32_t PreviousMode, size_t* Done);
-
-uint32_t PostboxStartFailure = 0;
+uint32_t PostboxJobFailure = 0;
 
 extern "C" _IMAGE_DOS_HEADER __ImageBase;
 
@@ -46,7 +36,7 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
     uint64_t* Pde = SelfMapEntry(address((uint64_t) (uintptr_t) Pte));
     uint64_t* Pdpte = SelfMapEntry(address((uint64_t) (uintptr_t) Pde));
     uint64_t* Pml4e = SelfMapEntry(address((uint64_t) (uintptr_t) Pdpte));
-    if (!Pml4e || !Pdpte || !Pde) return false;
+    if (!Pml4e || !Pdpte || !Pde || !Pte) return false;
 
     if (!(*Pml4e & 1) || !(*Pdpte & 1) || !(*Pde & 1)) return false;
     if (*Pdpte & (1ull << 7)) return false;       // 1 GB page
@@ -57,13 +47,12 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
     return true;
 }
 
-// Image protection verifier: the loader applied the final section map before
-// the entry, so this pass only verifies the split on the entry CPU. It has no
-// PostboxResolve, no PTE write, and no KeIpiGenericCall: the job image carries
-// no export-name table and no global TLB IPI.
+// The loader applied the final section map before the entry, so this pass only
+// verifies the split on the entry CPU. It has no export-name table, no PTE
+// write, and no global TLB IPI: the job image carries no resolver.
 bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
 {
-    PostboxStartFailure = 20;
+    PostboxJobFailure = 20;
     if (!Layout || Layout->Magic != PostboxLayoutMagic ||
         Layout->Version != PostboxLayoutVersion)
     {
@@ -75,7 +64,7 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
     if (L.ImageSize == 0 || L.AllocSize == 0 || L.SectionCount == 0 ||
         L.SectionCount > PostboxMaxSections || L.NtoskrnlBase == 0)
     {
-        PostboxStartFailure = 21;
+        PostboxJobFailure = 21;
         return false;
     }
 
@@ -83,7 +72,7 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
     if (L.ImageSize > PostboxLayoutMaxBytes || L.AllocSize > PostboxLayoutMaxBytes ||
         L.ImageSize > L.AllocSize || L.RawBase + L.AllocSize < L.RawBase)
     {
-        PostboxStartFailure = 24;
+        PostboxJobFailure = 24;
         return false;
     }
 
@@ -94,28 +83,32 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
     {
         print(ERROR("PostboxJob: image base mismatch (runtime %p, layout %p)"),
               (void*) (uintptr_t) ImageBase, (void*) (uintptr_t) L.ImageBase);
-        PostboxStartFailure = 23;
+        PostboxJobFailure = 23;
         return false;
     }
 
-    const uint64_t End = (L.RawBase + L.AllocSize) & ~0xFFFull;
-    if (L.ImageBase < L.RawBase || L.ImageBase >= End ||
-        L.ImageBase + L.ImageSize > End)
+    const uint64_t AllocEnd = (L.RawBase + L.AllocSize) & ~0xFFFull;
+    if (L.ImageBase < L.RawBase || L.ImageBase >= AllocEnd ||
+        L.ImageBase + L.ImageSize > AllocEnd)
     {
         print(ERROR("PostboxJob: image layout range is invalid"));
-        PostboxStartFailure = 24;
+        PostboxJobFailure = 24;
         return false;
     }
+
+    // Section protections apply only to the image. The allocation can extend
+    // past it; those pages must keep their RW/NX allocation state.
+    const uint64_t End = (L.ImageBase + L.ImageSize + 0xFFF) & ~0xFFFull;
 
     for (uint64_t Va = L.ImageBase; Va < End; Va += 0x1000)
     {
         uint32_t Flags = PostboxPageRNx;
-        const uint64_t PageEnd = Va + 0x1000;
         for (uint32_t i = 0; i < L.SectionCount; ++i)
         {
             const PostboxSectionLayout& S = L.Sections[i];
             const uint64_t SecStart = L.ImageBase + S.Rva;
             const uint64_t SecEnd = SecStart + S.Size;
+            const uint64_t PageEnd = Va + 0x1000;
             if (PageEnd <= (SecStart & ~0xFFFull) ||
                 Va >= ((SecEnd + 0xFFF) & ~0xFFFull))
                 continue;
@@ -126,10 +119,10 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
         const bool Execute = (Flags == PostboxPageRx);
 
         uint64_t* Verify = nullptr;
-        if (!GetPteForVa(address(Va), Verify))
+        if (!GetPteForVa(address(Va), Verify) || !Verify)
         {
             print(ERROR("PostboxJob: PTE verify walk failed at %p"), (void*) (uintptr_t) Va);
-            PostboxStartFailure = 27;
+            PostboxJobFailure = 27;
             return false;
         }
         const uint64_t Pte = *Verify;
@@ -139,7 +132,7 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
         {
             print(ERROR("PostboxJob: PTE verify mismatch at %p (pte 0x%llX)"),
                   (void*) (uintptr_t) Va, (unsigned long long) Pte);
-            PostboxStartFailure = 27;
+            PostboxJobFailure = 27;
             return false;
         }
     }
@@ -147,5 +140,3 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
     print(INFO("PostboxJob: image protections verified (job-only)"));
     return true;
 }
-
-#endif // POSTBOX_JOB_ONLY

@@ -1,12 +1,12 @@
 // Job-only batch: one map, one entry, N jobs, one teardown.
 //
-// Included by main.cpp only when POSTBOX_JOB is defined. The controller owns an
+// Included by main.cpp for the job-only driver. The controller owns an
 // unnamed pagefile-backed section containing a sealed PostboxJobBatch and the
 // sealed job data. The driver runs inline in the entry thread, copies the
 // ciphertext batch to its stack, authenticates it, opens it, executes each job
-// with MmCopyVirtualMemory, seals the results back into the section, and
-// returns. There is no timer, DPC, work item, thread, or state page. The image
-// is freed by the loader after the entry returns.
+// with the in-house CR3 CopyVirtualMemory path, seals the results back into the
+// section, and returns. There is no timer, DPC, work item, thread, or state
+// page. The image is freed by the loader after the entry returns.
 //
 // Version 2 transport: the batch and each data region are ChaCha20-sealed, and
 // the batch ciphertext is authenticated with SipHash-2-4. The 32-byte master in
@@ -14,67 +14,94 @@
 // then zeroed, and only the derived key schedule survives on the transient
 // entry stack (PostboxJobCrypto.h).
 //
-// TargetPid == 0 means the current (loader) process. A cross-process batch
-// takes PsAcquireProcessExitSynchronization once, for the whole batch, and
-// releases it after the last job. Same-process batches take no exit sync.
-#ifdef POSTBOX_JOB
+// TargetPid == 0 means the current (loader) process. Cross-process batches
+// resolve the target by walking ActiveProcessLinks from the current process;
+// the job layer takes no object-manager reference (documented limitation). The
+// create time is read directly from _EPROCESS->CreateTime. No nt exports are
+// imported or called by the job path.
 
 // Each data transfer goes through a kernel stack chunk, so a 64 KiB job never
 // needs a pool allocation. The chunk size is a multiple of the ChaCha20 block
 // size, so the byte offset stays block-aligned across chunks.
 constexpr uint32_t PostboxJobChunkBytes = 0x400;
 
-// The job path needs seven resolved routines. Copy them from the loader-owned
-// config into one stack table; both the config copy and the table are wiped
-// before returning, so neither remains resident after the entry. The persistent
-// channel's state-page move does not run in job mode.
-struct PostboxJobImports
-{
-    FnPsGetCurrentProcess PsGetCurrentProcess;
-    FnPsLookupProcessByProcessId PsLookupProcessByProcessId;
-    FnObDereferenceObject ObDereferenceObject;
-    FnMmCopyVirtualMemory MmCopyVirtualMemory;
-    FnPsAcquireProcessExitSynchronization AcquireExitSync;
-    FnPsReleaseProcessExitSynchronization ReleaseExitSync;
-    FnPsGetProcessCreateTimeQuadPart CreateTime;
-};
-
-static void PostboxJobTakeImports(const PostboxJobConfig& Cfg, PostboxJobImports* I)
-{
-    I->PsGetCurrentProcess = (FnPsGetCurrentProcess) Cfg.Imports[0];
-    I->PsLookupProcessByProcessId = (FnPsLookupProcessByProcessId) Cfg.Imports[1];
-    I->ObDereferenceObject = (FnObDereferenceObject) Cfg.Imports[2];
-    I->MmCopyVirtualMemory = (FnMmCopyVirtualMemory) Cfg.Imports[3];
-    I->AcquireExitSync = (FnPsAcquireProcessExitSynchronization) Cfg.Imports[4];
-    I->ReleaseExitSync = (FnPsReleaseProcessExitSynchronization) Cfg.Imports[5];
-    I->CreateTime = (FnPsGetProcessCreateTimeQuadPart) Cfg.Imports[6];
-}
-
-// Copy between a user VA in SourceProcess and either a user VA in TargetProcess
-// or a kernel stack buffer. MmCopyVirtualMemory accepts the kernel destination
-// with PreviousMode=KernelMode (the same pattern as PostboxCopy). The batch
-// validator has already range-checked every user VA.
-static int32_t PostboxJobCopy(const PostboxJobImports& Imports,
-                              void* SourceProcess, uint64_t SourceVa,
-                              void* TargetProcess, uint64_t TargetVa, size_t Size,
-                              size_t* DoneOut)
+// Copy Size bytes between two CR3 address spaces. Source and destination may be
+// user VAs in different processes or kernel VAs in the current process; the
+// in-house path walks the page tables and maps each physical page, so it never
+// calls the Windows copy routine and never changes the current process.
+//
+// Resident-page policy: the walk requires present PTEs in both address spaces.
+// A paged-out target/source page is reported as 0xC0000101 (source) or
+// 0xC0000102 (destination); the job path does not fault pages in.
+static int32_t PostboxJobCopy(uint64_t SourceCr3, uint64_t SourceVa,
+                              uint64_t TargetCr3, uint64_t TargetVa,
+                              size_t Size, size_t* DoneOut)
 {
     if (DoneOut) *DoneOut = 0;
     if (!Size) return 0;
-    if (!Imports.MmCopyVirtualMemory) return (int32_t) 0xC0000001;
+    if (Size > 0xFFFFFFFFull) return (int32_t) 0xC0000001;
+    if (!SourceCr3 || !TargetCr3) return (int32_t) 0xC0000100;
 
-    size_t Done = 0;
-    const int32_t Status = Imports.MmCopyVirtualMemory(
-        SourceProcess, (void*) (uintptr_t) SourceVa,
-        TargetProcess, (void*) (uintptr_t) TargetVa,
-        Size, 0 /* KernelMode */, &Done);
-    if (DoneOut) *DoneOut = Done;
-    return Status;
+    const cr3 SrcCr3{SourceCr3};
+    const cr3 DstCr3{TargetCr3};
+    if (!IsAddressValid(address(SourceVa), SrcCr3))
+        return (int32_t) 0xC0000101;
+    if (!IsAddressValid(address(TargetVa), DstCr3))
+        return (int32_t) 0xC0000102;
+
+    if (!CopyVirtualMemory(address(SourceVa), SrcCr3,
+                           address(TargetVa), DstCr3,
+                           (uint32_t) Size))
+        return (int32_t) 0xC0000005;
+
+    if (DoneOut) *DoneOut = Size;
+    return 0;
 }
 
-// EPROCESS layout check for the job-only build. The caller passes
-// PsGetCurrentProcess; the fields below are the same offsets pinned by the
-// static asserts in Lib/structs.h.
+// Current EPROCESS without the PsGetCurrentProcess export. 19041 x64: the GS base is the
+// KPCR, KPCR.PrcbData.CurrentThread is at +0x188, KTHREAD.ApcState is at +0x98,
+// and KAPC_STATE.Process is +0x20. These are the same fields the export reads,
+// so an attached thread still reports the attached process.
+static void* PostboxJobCurrentProcess()
+{
+    const uint64_t Kpcr = rdmsr(0xC0000101);
+    if (!IsObjectKernelPointer(Kpcr)) return nullptr;
+
+    void* Thread = *(void* const*) (uintptr_t) (Kpcr + 0x188);
+    if (!IsObjectKernelPointer((uint64_t) (uintptr_t) Thread)) return nullptr;
+
+    void* Process = *(void* const*) ((uintptr_t) Thread + 0x98 + 0x20);
+    return IsObjectKernelPointer((uint64_t) (uintptr_t) Process) ? Process : nullptr;
+}
+
+// Process lookup equivalent: walk ActiveProcessLinks from the
+// current process. The job layer deliberately takes no object reference; the
+// caller's create-time check rejects a recycled PID, and the target must stay
+// alive for the batch. The walk is bounded and only follows kernel pointers.
+static void* PostboxJobLookupProcess(uint64_t Pid)
+{
+    void* Current = PostboxJobCurrentProcess();
+    if (!Current) return nullptr;
+
+    const _EPROCESS* Start = (const _EPROCESS*) Current;
+    const _EPROCESS* P = Start;
+    for (uint32_t Steps = 0; Steps < 0x10000; ++Steps)
+    {
+        if ((uint64_t) (uintptr_t) P->UniqueProcessId == Pid)
+            return (void*) P;
+
+        const _LIST_ENTRY* Next = P->ActiveProcessLinks.Flink;
+        if (!Next || !IsObjectKernelPointer((uint64_t) (uintptr_t) Next))
+            return nullptr;
+        P = (const _EPROCESS*) (uintptr_t)
+            ((const uint8_t*) Next - offsetof(_EPROCESS, ActiveProcessLinks));
+        if (P == Start) break;
+    }
+    return nullptr;
+}
+
+// EPROCESS layout check for the job-only build. The fields below are the same
+// offsets pinned by the static asserts in Lib/structs.h.
 static bool PostboxJobLayoutOk(void* Current)
 {
     if (!Current) return false;
@@ -89,7 +116,7 @@ static bool PostboxJobLayoutOk(void* Current)
 // Runs one batch inline in the entry thread. PASSIVE_LEVEL (DriverEntry).
 bool PostboxRunJobs(const PostboxJobConfig* Config)
 {
-    PostboxStartFailure = 40;
+    PostboxJobFailure = 40;
     if (!Config) return false;
 
     // The config page is kernel memory owned by the loader. Copy it first so a
@@ -107,35 +134,38 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     uint32_t ConfigError = 0;
     if (!PostboxJobConfigValid(Cfg, &ConfigError))
     {
-        PostboxStartFailure = ConfigError ? ConfigError : 40;
+        PostboxJobFailure = ConfigError ? ConfigError : 40;
         WipeConfigKey();
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     }
 
-    PostboxJobImports Imports{};
-    PostboxJobTakeImports(Cfg, &Imports);
-
     auto FailEarly = [&](uint32_t Code) -> bool
     {
-        PostboxStartFailure = Code;
+        PostboxJobFailure = Code;
         WipeConfigKey();
-        PostboxWipe(&Imports, sizeof(Imports));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     };
 
-    if (!Imports.PsGetCurrentProcess || !Imports.PsLookupProcessByProcessId ||
-        !Imports.ObDereferenceObject || !Imports.MmCopyVirtualMemory ||
-        !Imports.AcquireExitSync || !Imports.ReleaseExitSync || !Imports.CreateTime)
-        return FailEarly(47);
-
-    void* Current = Imports.PsGetCurrentProcess();
+    void* Current = PostboxJobCurrentProcess();
     if (!Current)
         return FailEarly(47);
 
     if (!PostboxJobLayoutOk(Current))
         return FailEarly(49);
+
+    // The entry thread runs in the loader process, so its live CR3 is the
+    // section/stack address space. Cross-process jobs use the target
+    // KPROCESS->UserDirectoryTableBase instead (the user CR3 under KVA shadow).
+    uint64_t CurrentCr3 = (uint64_t) read_cr3();
+    if (!CurrentCr3)
+        return FailEarly(47);
+
+    // CopyVirtualMemory reads present PTEs directly and does not fault. The
+    // controller maps and writes the whole section before spawning this process,
+    // so every batch/data page is resident before the first CR3 copy. A job
+    // section with a paged-out page is treated as unmapped (0xC0000101/0x102).
 
     // Take the master out of both config copies before touching the section.
     // The loader-owned page is writable; the stack copy is wiped immediately.
@@ -152,12 +182,11 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
     auto Fail = [&](uint32_t Code) -> bool
     {
-        PostboxStartFailure = Code;
+        PostboxJobFailure = Code;
         PostboxWipe(&Keys, sizeof(Keys));
         PostboxWipe(Master, sizeof(Master));
         PostboxWipe(Chunk, sizeof(Chunk));
         PostboxWipe(&Batch, sizeof(Batch));
-        PostboxWipe(&Imports, sizeof(Imports));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     };
@@ -165,7 +194,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     // Copy the sealed batch. Authenticate the ciphertext before opening it.
     size_t HeaderDone = 0;
     const int32_t HeaderStatus = PostboxJobCopy(
-        Imports, Current, Cfg.SectionVa, Current,
+        CurrentCr3, Cfg.SectionVa, CurrentCr3,
         (uint64_t) (uintptr_t) &Batch, sizeof(Batch), &HeaderDone);
     if (HeaderStatus < 0 || HeaderDone != sizeof(Batch))
     {
@@ -191,34 +220,31 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
     // Resolve the target once. TargetPid == 0 is the current process and takes
     // no reference and no exit synchronization.
-    void* Target = Current;
+    uint64_t TargetCr3 = CurrentCr3;
     const bool CrossProcess = Cfg.TargetPid != 0;
     if (CrossProcess)
     {
-        void* Process = nullptr;
-        int32_t Status = Imports.PsLookupProcessByProcessId(
-            (void*) (uintptr_t) Cfg.TargetPid, &Process);
-        if (Status < 0 || !Process)
+        void* Process = PostboxJobLookupProcess(Cfg.TargetPid);
+        if (!Process)
         {
             print(ERROR("PostboxJob: target process %llu not found"),
                   (unsigned long long) Cfg.TargetPid);
             return Fail(43);
         }
-        Target = Process;
 
-        if ((uint64_t) Imports.CreateTime(Process) != Cfg.TargetCreateTime)
+        // User VAs live in the process's user directory when KVA shadow is
+        // active. Fall back to the kernel directory when the user one is zero.
+        TargetCr3 = ((const _KPROCESS*) Process)->UserDirectoryTableBase;
+        if (!TargetCr3)
+            TargetCr3 = ((const _KPROCESS*) Process)->DirectoryTableBase;
+        if (!TargetCr3)
+            return Fail(43);
+
+        if ((uint64_t) ((const _EPROCESS*) Process)->CreateTime.QuadPart !=
+            Cfg.TargetCreateTime)
         {
             print(ERROR("PostboxJob: target create time mismatch"));
-            Imports.ObDereferenceObject(Process);
             return Fail(44);
-        }
-
-        Status = Imports.AcquireExitSync(Process);
-        if (Status < 0)
-        {
-            print(ERROR("PostboxJob: exit synchronization failed"));
-            Imports.ObDereferenceObject(Process);
-            return Fail(45);
         }
     }
 
@@ -244,9 +270,9 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
             if (Job.Op == pb_job_read)
             {
-                // target -> chunk, seal, chunk -> section
-                Status = PostboxJobCopy(Imports, Target, Job.Address + Off,
-                                        Current, (uint64_t) (uintptr_t) Chunk,
+                // target -> chunk, open, chunk -> section
+                Status = PostboxJobCopy(TargetCr3, Job.Address + Off,
+                                        CurrentCr3, (uint64_t) (uintptr_t) Chunk,
                                         N, &Done);
                 if (Status < 0 || Done != N) break;
 
@@ -256,16 +282,16 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
                     break;
                 }
 
-                Status = PostboxJobCopy(Imports, Current,
+                Status = PostboxJobCopy(CurrentCr3,
                                         (uint64_t) (uintptr_t) Chunk,
-                                        Current, DataVa + Off, N, &Done);
+                                        CurrentCr3, DataVa + Off, N, &Done);
                 if (Status < 0 || Done != N) break;
             }
             else
             {
                 // section -> chunk, open, chunk -> target
-                Status = PostboxJobCopy(Imports, Current, DataVa + Off,
-                                        Current, (uint64_t) (uintptr_t) Chunk,
+                Status = PostboxJobCopy(CurrentCr3, DataVa + Off,
+                                        CurrentCr3, (uint64_t) (uintptr_t) Chunk,
                                         N, &Done);
                 if (Status < 0 || Done != N) break;
 
@@ -275,9 +301,9 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
                     break;
                 }
 
-                Status = PostboxJobCopy(Imports, Current,
+                Status = PostboxJobCopy(CurrentCr3,
                                         (uint64_t) (uintptr_t) Chunk,
-                                        Target, Job.Address + Off, N, &Done);
+                                        TargetCr3, Job.Address + Off, N, &Done);
                 if (Status < 0 || Done != N) break;
             }
 
@@ -288,6 +314,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         Job.Done = (uint32_t) Total;
         if (Status < 0 || Total != Job.Size) AllOk = false;
         PostboxWipe(&DataVa, sizeof(DataVa));
+        PostboxWipe(&Total, sizeof(Total));
     }
 
     // The completion marker and result records are sealed as one batch. The
@@ -301,7 +328,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     {
         size_t ResultDone = 0;
         const int32_t ResultStatus = PostboxJobCopy(
-            Imports, Current, (uint64_t) (uintptr_t) &Batch, Current,
+            CurrentCr3, (uint64_t) (uintptr_t) &Batch, CurrentCr3,
             Cfg.SectionVa, sizeof(Batch), &ResultDone);
         if (ResultStatus < 0 || ResultDone != sizeof(Batch))
         {
@@ -310,23 +337,15 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         }
     }
 
-    if (CrossProcess)
-    {
-        Imports.ReleaseExitSync(Target);
-        Imports.ObDereferenceObject(Target);
-    }
-
-    PostboxWipe(&Target, sizeof(Target));
+    PostboxWipe(&TargetCr3, sizeof(TargetCr3));
+    PostboxWipe(&CurrentCr3, sizeof(CurrentCr3));
     PostboxWipe(&Current, sizeof(Current));
     PostboxWipe(Chunk, sizeof(Chunk));
     PostboxWipe(&Keys, sizeof(Keys));
     PostboxWipe(&Batch, sizeof(Batch));
-    PostboxWipe(&Imports, sizeof(Imports));
     PostboxWipe(&Cfg, sizeof(Cfg));
     PostboxWipe(Master, sizeof(Master));
 
-    PostboxStartFailure = AllOk ? 0 : 46;
+    PostboxJobFailure = AllOk ? 0 : 46;
     return AllOk;
 }
-
-#endif // POSTBOX_JOB

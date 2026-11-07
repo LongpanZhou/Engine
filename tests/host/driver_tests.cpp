@@ -56,7 +56,7 @@ extern "C" void** __imp_PsInitialSystemProcess = &g_HostPsInitialSystemProcess;
 extern "C" void** __imp_PsLoadedModuleList = &g_HostPsLoadedModuleList;
 
 // Unity order continues like main.cpp: Strings.h (encoded names/patterns) and
-// Locate.cpp (ScanModuleImage + ResolveRipRelative) sit after Scan.cpp.
+// Locate.cpp (ScanModuleImage) sits after Scan.cpp.
 #include "../../Driver/Strings.h"
 #include "../../Driver/Locate.cpp"
 #include "../../Driver/Lib/pure.h"
@@ -73,7 +73,7 @@ static uintptr_t AddrOf(address A) { return static_cast<uintptr_t>(A); }
 // ===========================================================================
 
 // The encode contract exactly as the driver's runtime decode sites rely on:
-//   * PostboxResolve:  byte ^ SEED, restored into stack buffers
+//   * Mem.cpp:        byte ^ SEED, restored into stack buffers
 //   * MemDecodeName:   byte ^ SEED, restored into stack buffers
 // Per name:
 //   * encoded content byte != 0     (no mid-string truncation)
@@ -101,39 +101,13 @@ static void TestEncodeOne(const char (&name)[N])
     CHECK(encoded.Bytes[N - 1] == '\0');   // terminator preserved
 }
 
-// The full plaintext list the driver encodes with EncodeName: PostboxResolve's
-// 19 import names, MemSetPreStartNtoskrnl's two data exports, and the four NMI
-// names used by the NMI gate/sanitizer. If a name is added to the driver, add
-// it here; if one is removed, remove it here.
+// The full plaintext list the driver encodes with EncodeName: Mem.cpp's two
+// data exports. If a name is added to the driver, add it here; if one is
+// removed, remove it here.
 static void TestEncodeNameContract()
 {
-    TestEncodeOne("KeInitializeTimerEx");
-    TestEncodeOne("KeInitializeDpc");
-    TestEncodeOne("KeSetCoalescableTimer");
-    TestEncodeOne("KeCancelTimer");
-    TestEncodeOne("KeFlushQueuedDpcs");
-    TestEncodeOne("ExQueueWorkItem");
-    TestEncodeOne("PsLookupProcessByProcessId");
-    TestEncodeOne("ObDereferenceObject");
-    TestEncodeOne("KeDelayExecutionThread");
-    TestEncodeOne("PsGetProcessCreateTimeQuadPart");
-    TestEncodeOne("ExAllocatePoolWithTag");
-    TestEncodeOne("ExFreePool");
-    TestEncodeOne("MmCopyVirtualMemory");
-    TestEncodeOne("KeIpiGenericCall");
-    TestEncodeOne("PsGetCurrentProcess");
-    TestEncodeOne("PsAcquireProcessExitSynchronization");
-    TestEncodeOne("PsReleaseProcessExitSynchronization");
-    TestEncodeOne("PsCreateSystemThread");
-    TestEncodeOne("NtClose");
     TestEncodeOne("PsInitialSystemProcess");
     TestEncodeOne("PsLoadedModuleList");
-
-    // NMI gate / sanitizer names (Postbox.cpp PostboxNmiResolve)
-    TestEncodeOne("KeRegisterNmiCallback");
-    TestEncodeOne("KeDeregisterNmiCallback");
-    TestEncodeOne("KeGetCurrentProcessorNumberEx");
-    TestEncodeOne("nmicallbackhandler");
 }
 
 static void TestEncodedNamesCrossDecode()
@@ -375,7 +349,7 @@ static void TestStringHelpers()
 }
 
 // ===========================================================================
-// 3. Scan.cpp exports + Locate.cpp (ScanModuleImage / ResolveRipRelative)
+// 3. Scan.cpp exports + Locate.cpp (ScanModuleImage)
 // ===========================================================================
 
 // A minimal PE32+ image in MAPPED layout (RVA == buffer offset), which is what
@@ -500,20 +474,6 @@ static void TestSectionScanAndModuleScan()
     CHECK(SectionScan(emptySection.data(), "PAGE", pageSig.data(), pageSig.Length) == nullptr);
 }
 
-static void TestResolveRipRelative()
-{
-    uint8_t instr[16] = {};
-    int32_t disp = -0x10;
-    memcpy(instr + 3, &disp, sizeof(disp));
-    CHECK(AddrOf(ResolveRipRelative(instr, 3, 7))
-          == reinterpret_cast<uintptr_t>(instr) + 7 - 0x10);
-
-    int32_t positive = 0x40;
-    memcpy(instr + 3, &positive, sizeof(positive));
-    CHECK(AddrOf(ResolveRipRelative(instr, 3, 6))
-          == reinterpret_cast<uintptr_t>(instr) + 6 + 0x40);
-}
-
 template<size_t N>
 static void CheckStringsPattern(const Pattern<N>& Encoded)
 {
@@ -523,7 +483,6 @@ static void CheckStringsPattern(const Pattern<N>& Encoded)
 
     // The '?' byte is the wildcard sentinel, so a literal 0x3F byte cannot be
     // expressed: any 0x3F in the decoded bytes must be a '?' wildcard position.
-    // Check the decoded bytes; the stored bytes are SEED-XORed.
     for (size_t i = 0; i < P.Length; ++i)
         if (P.Bytes[i] != '?')
             CHECK(static_cast<unsigned char>(P.Bytes[i]) != 0x3F);
@@ -532,31 +491,13 @@ static void CheckStringsPattern(const Pattern<N>& Encoded)
 static void TestStringsHeader()
 {
     // Decoded names must equal the plaintext the driver searches for.
-    CHECK(strcmp(Decode(NtoskrnlName).data(), "ntoskrnl.exe") == 0);
     CHECK(strcmp(Decode(PageSectionName).data(), "PAGE") == 0);
     CHECK(strcmp(Decode(TextSectionName).data(), ".text") == 0);
-    CHECK(wcscmp(Decode(CiDllName).data(), L"ci.dll") == 0);
-    CHECK(wcscmp(Decode(WdFilterName).data(), L"WdFilter.sys") == 0);
 
     // Pinned lengths: a wrong token count changes what the scanner matches.
-    CHECK(PiDDBCacheListSignature.Length == 17);
-    CHECK(PiDDBCacheTableSignature.Length == 15);
-    CHECK(MmUnloadedDriversSignature.Length == 10);
-    CHECK(MmLastUnloadedDriverSignature.Length == 9);
     CHECK(PteBaseSignature.Length == 13);
     CHECK(PfnPteAddressSignature.Length == 18);
 
-    CheckStringsPattern(PiDDBCacheListSignature);
-    CheckStringsPattern(PiDDBCacheTableSignature);
-    CheckStringsPattern(PiDDBLockSignature);
-    CheckStringsPattern(MmUnloadedDriversSignature);
-    CheckStringsPattern(MmLastUnloadedDriverSignature);
-    CheckStringsPattern(KernelHashBucketListSignature21H1);
-    CheckStringsPattern(KernelHashBucketListSignature22H2);
-    CheckStringsPattern(WdFilterRuntimeDriversListSignature);
-    CheckStringsPattern(WdFilterRuntimeDriversCountSignature);
-    CheckStringsPattern(WdFilterFreeDriverInfoSignature);
-    CheckStringsPattern(WdFilterFreeDriverInfoSignatureAlt);
     CheckStringsPattern(PteBaseSignature);
     CheckStringsPattern(PfnPteAddressSignature);
 }
@@ -608,7 +549,6 @@ static void RunDriverUnitTests()
     TestStringHelpers();
     TestFindFuncExports();
     TestSectionScanAndModuleScan();
-    TestResolveRipRelative();
     TestStringsHeader();
 
     TestWideEqualsIgnoreCase();

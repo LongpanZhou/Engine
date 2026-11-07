@@ -1,15 +1,5 @@
-// Locate-by-signature helpers shared by the memory extractors and the trace
-// cleaners: the .text-then-.PAGE image scan and the rip-relative displacement
-// resolve. This file follows Strings.h in the unity order.
-
-// rip-relative reference -> absolute address: disp32 sits at OffsetOffset, the
-// instruction ends after InstructionSize bytes.
-address ResolveRipRelative(const void *Instruction, uint32_t OffsetOffset, uint32_t InstructionSize)
-{
-    auto Instr = (size_t) Instruction;
-    int32_t Offset = *(int32_t *) (Instr + OffsetOffset);
-    return (address) (Instr + InstructionSize + Offset);
-}
+// Locate-by-signature helper: the .text-then-.PAGE image scan used by the
+// memory extractors. This file follows Strings.h in the unity order.
 
 // Pattern scan over one module image: .text first, then .PAGE. The section
 // scans are quiet; exactly one result is reported after all attempts finish.
@@ -33,11 +23,6 @@ static address ScanModuleImageSections(address Base, const char *Sig, size_t Siz
         print(ERROR("SIGNATURE NOT FOUND!"));
 
     return Match;
-}
-
-address ScanModuleImage(address Base, const char *Sig, size_t Size)
-{
-    return ScanModuleImageSections(Base, Sig, Size);
 }
 
 // Overload for the length-carrying signatures built by PatternToBytes. Embedded NUL bytes in the

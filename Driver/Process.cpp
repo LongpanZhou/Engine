@@ -124,11 +124,6 @@ static bool ProcessHasNameOfLength(_EPROCESS *pProcess, const wchar_t *ProcessNa
 }
 
 // True if the process's image path ends in ProcessName, with a '\' before it. Only the file name counts, not the directory
-bool ProcessHasName(_EPROCESS *pProcess, const wchar_t *ProcessName)
-{
-    if (!pProcess->ImageFilePointer || !pProcess->ImageFilePointer->FileName.Length) return false;
-    return ProcessHasNameOfLength(pProcess, ProcessName, WideStringLength(ProcessName));
-}
 
 _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1)
 {
@@ -136,8 +131,7 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
     print(INFO("Target EProcess Name: %ws"), ProcessName);
     print(INFO("Target PID: %p"), PID);
 
-    // Get system default EProcess and ListEntry from the loader-resolved data
-    // export; the Postbox image has no PsInitialSystemProcess IAT slot.
+    // Get system default EProcess and ListEntry from PsInitialSystemProcess.
     const uint64_t PsInitial = MemPsInitialSystemProcess();
     if (!PsInitial) return nullptr;
     _EPROCESS *Process = *(_EPROCESS **) (uintptr_t) PsInitial;
@@ -145,8 +139,8 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
     _LIST_ENTRY *pCurrent = pHead;
 
     // Walk bound: a torn or corrupt Flink must not turn this into an endless walk or a walk off
-    // the list (the same MaxWalk pattern as the module-list walkers in Hide.cpp). Real process
-    // counts are far below the bound, so a well-formed list ends long before it
+    // the list. Real process counts are far below the bound, so a well-formed list ends long
+    // before it
     constexpr uint32_t MaxProcessWalk = 4096;
     uint32_t Count = 0;
     size_t TargetNameLength = 0;   // fixed for the walk; measured on the first matchable entry
@@ -181,25 +175,8 @@ _EPROCESS *EnumerateEProcess(const wchar_t *ProcessName, const uint64_t PID = -1
 // Runtime layout check for the EPROCESS/PEB fields the driver reads.
 // The static asserts in structs.h pin the compile-time offsets; this check
 // proves the live System process matches the same layout before any walk.
-// The job-only build performs the equivalent check from its loader-provided
-// PsGetCurrentProcess import, so it does not need the System import here.
-#ifndef POSTBOX_JOB_ONLY
-bool VerifyProcessLayout()
-{
-    const uint64_t PsInitial = MemPsInitialSystemProcess();
-    if (!PsInitial) return false;
-    const _EPROCESS* System = *(_EPROCESS **) (uintptr_t) PsInitial;
-    if (!System) return false;
-    if (System->UniqueProcessId != (void*) 4) return false;
-    if (System->Peb != nullptr) return false;
-    if (!System->ActiveProcessLinks.Flink || !System->ActiveProcessLinks.Blink) return false;
-    if (System->ImageFileName[0] != 'S' || System->ImageFileName[1] != 'y' ||
-        System->ImageFileName[2] != 's' || System->ImageFileName[3] != 't' ||
-        System->ImageFileName[4] != 'e' || System->ImageFileName[5] != 'm')
-        return false;
-    return EnumerateEProcess(L"System", 4) == System;
-}
-#endif // POSTBOX_JOB_ONLY
+// The job-only build performs the equivalent check from its manual EPROCESS
+// walk, so it does not need the System import here.
 
 #ifdef DEBUG
 // Debug-only self-test (DriverEntry step 0.8): the EPROCESS/module walkers must

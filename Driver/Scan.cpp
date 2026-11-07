@@ -3,7 +3,7 @@
 
 // Self-implemented string/byte helpers. The scan path must not pull CRT routines into the import
 // table: strlen/strcmp/memcmp are exported by ntoskrnl and would be listed next to DbgPrintEx,
-// which is exactly the kind of import the trace cleaners are meant to avoid
+// which is exactly the kind of import the runtime resolvers are meant to avoid
 static size_t StringLength(const char* String)
 {
     size_t Length = 0;
