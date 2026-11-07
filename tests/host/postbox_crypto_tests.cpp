@@ -957,14 +957,18 @@ static void TestPostboxConfigValid()
     CHECK(IsInvalid([](PostboxConfig& c) { c.Layout.NtoskrnlBase = 0; }));
 
     // Reserved bit 0 marks the independent-page image; a pool image must be
-    // refused (the reaper would call MmFreeIndependentPages on it).
+    // refused (the reaper would call MmFreeIndependentPages on it). Bit 1 marks
+    // the in-house global-PTE image and does not carry Mm* pointers.
     CHECK(IsInvalid([](PostboxConfig& c) { c.Reserved = 0; }));
-    CHECK(IsInvalid([](PostboxConfig& c) { c.Reserved = 2; }));
     {
         PostboxConfig c = MakeValidConfig();
-        c.Reserved = 3;                        // bit 0 set; other bits ignored
+        c.Reserved = PostboxConfigReservedGlobalPte;
+        c.MmAllocateIndependentPages = 0;
+        c.MmSetPageProtection = 0;
+        c.MmFreeIndependentPages = 0;
         CHECK(PostboxConfigValid(c, &err));
     }
+    CHECK(IsInvalid([](PostboxConfig& c) { c.Reserved = 3; }));
 
     CHECK(IsInvalid([](PostboxConfig& c) { c.MailboxVa = 0x10004; }));   // unaligned
     {

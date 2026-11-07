@@ -276,6 +276,10 @@ static_assert(offsetof(PostboxConfig, MmFreeIndependentPages) == 0x108,
 
 constexpr uint32_t PostboxConfigVersion = 4;
 constexpr uint32_t PostboxConfigReservedIndependent = 1;
+// Bit 1: the loader mapped the image with its own global PTEs (locked user
+// pages in the shared KUSER_SHARED_DATA PT window). There is no Mm* allocation
+// and the driver must never call MmFreeIndependentPages for this image.
+constexpr uint32_t PostboxConfigReservedGlobalPte = 2;
 
 // MmCopyMemory's documented user path stops below MmUserProbeAddress, not at
 // 2^47. Use the tighter bound for every mailbox/target range check so a request
@@ -405,16 +409,20 @@ inline bool PostboxConfigValid(const PostboxConfig& cfg, uint32_t* error = nullp
         !cfg.Pid || !cfg.MailboxVa || !cfg.CreateTime || !cfg.SessionId)
         return fail();
     if (!cfg.Layout.NtoskrnlBase) return fail();
-    // The self-free reaper may only call MmFreeIndependentPages on an
-    // independent allocation; a pool image must fail closed.
-    if (!(cfg.Reserved & PostboxConfigReservedIndependent)) return fail();
+    // A persistent image is either an Mm independent-page allocation (bit 0,
+    // self-free uses MmFreeIndependentPages) or an in-house global PTE mapping
+    // (bit 1, no Mm* pointer at all). A pool image must fail closed.
+    const bool independent = (cfg.Reserved & PostboxConfigReservedIndependent) != 0;
+    const bool globalPte = (cfg.Reserved & PostboxConfigReservedGlobalPte) != 0;
+    if ((!independent && !globalPte) || (independent && globalPte)) return fail();
     if (cfg.MailboxVa > PostboxUserLimit - PostboxBytes || (cfg.MailboxVa & 7))
         return fail();
 
     if (!PostboxKeyNonZero(cfg.Key, sizeof(cfg.Key))) return fail();
 
-    if (!cfg.MmAllocateIndependentPages || !cfg.MmSetPageProtection ||
-        !cfg.MmFreeIndependentPages)
+    if (!globalPte &&
+        (!cfg.MmAllocateIndependentPages || !cfg.MmSetPageProtection ||
+         !cfg.MmFreeIndependentPages))
         return fail();
 
     if (error) *error = 0;
