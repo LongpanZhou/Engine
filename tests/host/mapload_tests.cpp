@@ -176,6 +176,7 @@ extern "C" {
 // same fake kernel heap.
 namespace mapload { namespace kmap {
 static std::vector<uint8_t> g_LastModes;
+static uint64_t g_LastSealedKva = 0;
 bool Alloc(size_t size, void** user, uint64_t* kva, const uint8_t* modes)
 {
     if (!size || !user || !kva) return false;
@@ -195,6 +196,7 @@ bool Write(uint64_t kva, const void* data, size_t size)
     std::memcpy(d, data, size);
     return true;
 }
+bool SealUserAlias(uint64_t kva) { g_LastSealedKva = kva; return true; }
 bool Free(uint64_t kva) { g_Heap.Free(kva); return true; }
 bool IsMapped(uint64_t kva) { return g_Heap.Translate(kva, 1) != nullptr; }
 } } // namespace mapload::kmap
@@ -1096,6 +1098,7 @@ static void TestMapImageEndToEnd()
     CHECK(mapload::mapper::MapImage(file, &base, &entry, true, &allocBase, &allocSize,
                                     true, true, nullptr));
     CHECK(base == 0xFFFFF80000000333ull);
+    CHECK(mapload::kmap::g_LastSealedKva == base);
     CHECK(mapload::kmap::g_LastModes.size() == 3);
     if (mapload::kmap::g_LastModes.size() == 3)
     {
