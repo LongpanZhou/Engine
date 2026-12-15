@@ -15,8 +15,6 @@ using namespace intrin;
 
 #include "Crypt.cpp"   // compile-time string crypto: Encode, Decode, EncodeBytes
 #include "Scan.cpp"    // pattern parsing + PE image scanning: HexToByte, PatternToBytes, SignatureScan, SectionScan, FindFuncExports, FindFuncExportsBatch
-#include "Strings.h"   // encoded runtime names + byte signatures (needs EncodeBytes + PatternToBytes above)
-#include "Locate.cpp"  // locate-by-signature helper: ScanModuleImage
 
 #include "MemCache.h"  // transient cache contract used by Mem.cpp
 #include "Mem.cpp"     // kernel memory: CR3, page-table walk, Access*/CopyVirtualMemory, GetNtoskrnl, GetPteBase
@@ -114,7 +112,9 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 // PostboxJobConfig VA and SystemArgument2 to a status word, inserts it into its
 // current thread, and triggers APC delivery with one syscall. No kernel thread,
 // event, wait, or handle is created.
-extern "C" __declspec(dllexport) void PostboxApcBootstrap(
+// Kept alive for the KAPC entry but no longer exported: the build map supplies
+// its RVA to the loader, so the image carries no export directory or name.
+extern "C" __attribute__((used, retain)) void PostboxApcBootstrap(
     void* Apc, void** NormalRoutine, void** NormalContext,
     void** SystemArgument1, void** SystemArgument2)
 {

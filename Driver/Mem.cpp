@@ -203,10 +203,10 @@ inline bool IsAddressValid(address VirtualAddress, cr3 CR3)
 }
 
 // ---------------------------------------------------------------------------
-// Kernel image lookup and PTE translation. GetNtoskrnl finds ntoskrnl.exe by walking page tables; the two
-// extractors pull PTE_BASE and the PfnDatabase PteAddress column out of the live image by signature; and
-// GetVirtualAddress combines them into the PA -> VA translator that MapPhysicalToVirtual (defined right
-// below it) uses for its table lookups
+// Kernel image lookup and PTE translation. GetNtoskrnl returns the loader-supplied ntoskrnl base;
+// GetPteBase and GetPfnPteAddressBase return the loader-resolved PTE_BASE and PfnDatabase PteAddress
+// column bases after re-validating their canonical form; GetVirtualAddress combines them into the
+// PA -> VA translator that MapPhysicalToVirtual (defined right below it) uses for its table lookups
 // ---------------------------------------------------------------------------
 
 // Cached-result marker shared by GetNtoskrnl, GetPteBase and GetPfnPteAddressBase: 0 = not computed
@@ -218,6 +218,8 @@ constexpr uint64_t Failed = 1;
 static uint64_t CachedNtoskrnl = 0;
 static uint64_t CachedPteBase = 0;
 static uint64_t CachedPfnPteAddressBase = 0;
+static uint64_t LoaderPteBase = 0;
+static uint64_t LoaderPfnPteAddressBase = 0;
 
 // SEED-XOR decode a debug/test name into a stack buffer. The encoded bytes carry
 // no plaintext name, and Decode is the same XOR.
@@ -235,6 +237,16 @@ void MemSetPreStartNtoskrnl(uint64_t Base)
     __atomic_store_n(&PreStartNtoskrnl, Base, __ATOMIC_SEQ_CST);
     if (!Base) return;
     __atomic_store_n(&CachedNtoskrnl, Base, __ATOMIC_SEQ_CST);
+}
+
+// The loader resolves PTE_BASE and the PfnDatabase PteAddress column from the
+// live MmGetVirtualForPhysical and passes them in the verified job layout.
+void MemSetPreStartKernelBases(uint64_t PteBase, uint64_t PfnPteAddressBase)
+{
+    __atomic_store_n(&LoaderPteBase, PteBase, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&LoaderPfnPteAddressBase, PfnPteAddressBase, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&CachedPteBase, PteBase, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&CachedPfnPteAddressBase, PfnPteAddressBase, __ATOMIC_SEQ_CST);
 }
 
 uint64_t MemPsInitialSystemProcess()
@@ -294,64 +306,33 @@ address GetNtoskrnl()
     return nullptr;
 }
 
-// Shared body of the two extractors below: scans .text then .PAGE of ntoskrnl for the instruction
-// signature, verifies the shl displacement byte at Match + GuardOffset, and reads the imm64 at
-// Match + 2 (must be a canonical kernel pointer). The caller does the caching
-template<size_t N>
-static address ExtractImm64(const Pattern<N> &Sig, uint32_t GuardOffset, const char *What)
-{
-    (void) What;   // diagnostic label; print() is compiled out in release
-    address Base = GetNtoskrnl();
-    if (!Base) return nullptr;
-
-    // The pattern can live in PAGE or .text depending on build; the shared helper tries both
-    address Match = ScanModuleImage(Base, Sig);
-    if (!Match) return nullptr;
-    print(INFO("%s: instruction at %p matches"), What, (void *) Match);
-
-    if (*(uint8_t *) (Match + GuardOffset) != 0x19)
-    {
-        print(WARN("%s: match at %p is not followed by a shl, discarding"), What, (void *) Match);
-        return nullptr;
-    }
-
-    uint64_t Value = *(uint64_t *) (Match + 2);
-    if ((Value >> 48) != 0xFFFF) // canonical kernel pointers have the top 16 bits all set
-    {
-        print(WARN("%s: extracted value %p is not a kernel pointer"), What, (void *) Value);
-        return nullptr;
-    }
-
-    print(OK("%s: extracted %p, instruction at %p"), What, (void *) Value, (void *) Match);
-    return (address) Value;
-}
-
-// PTE_BASE, the base of the page-table self-map the kernel uses for MiGetPteAddress. Not exported; on this
-// layout MmGetVirtualForPhysical holds it as the plain imm64 of
-//     mov rdx, <PTE_BASE>
-//     shl rdx, 19h
-// Kernel constant plus a megabytes-scale scan: read once, then cache (same pattern as GetNtoskrnl)
+// PTE_BASE, the base of the page-table self-map the kernel uses for MiGetPteAddress. The loader
+// resolves it from the live MmGetVirtualForPhysical code and passes it in the verified job layout;
+// the driver only re-validates the canonical form and caches it.
 address GetPteBase()
 {
     uint64_t Cached = __atomic_load_n(&CachedPteBase, __ATOMIC_SEQ_CST);
     if (Cached) return Cached == Failed ? nullptr : (address) Cached;
 
-    address PteBase = ExtractImm64(Decode(PteBaseSignature), 13, "GetPteBase");
-    __atomic_store_n(&CachedPteBase, PteBase ? (uint64_t) PteBase : Failed, __ATOMIC_SEQ_CST);
-    return PteBase;
+    uint64_t Base = __atomic_load_n(&LoaderPteBase, __ATOMIC_SEQ_CST);
+    if ((Base >> 47) != 0x1FFFF || (Base & 0xFFF) || (((Base >> 39) & 0x1FF) < 0x100))
+        return nullptr;
+    __atomic_store_n(&CachedPteBase, Base, __ATOMIC_SEQ_CST);
+    return (address) Base;
 }
 
-// Base of the PfnDatabase PteAddress column, extracted the same way as GetPteBase. The imm64 is the address of
-// entry 0's PteAddress field, so the PteAddress of PFN n is at Base + n * 0x30 (the function's rdx = PFN * 6, scaled
-// by 8 in the [rax+rdx*8] load). Read once, then cached
+// Base of the PfnDatabase PteAddress column (entry 0's PteAddress field; PFN n is at
+// Base + n * 0x30). Loader-supplied alongside PTE_BASE; the driver validates it here.
 address GetPfnPteAddressBase()
 {
     uint64_t Cached = __atomic_load_n(&CachedPfnPteAddressBase, __ATOMIC_SEQ_CST);
     if (Cached) return Cached == Failed ? nullptr : (address) Cached;
 
-    address PfnPteAddressBase = ExtractImm64(Decode(PfnPteAddressSignature), 17, "GetPfnPteAddressBase");
-    __atomic_store_n(&CachedPfnPteAddressBase, PfnPteAddressBase ? (uint64_t) PfnPteAddressBase : Failed, __ATOMIC_SEQ_CST);
-    return PfnPteAddressBase;
+    uint64_t Base = __atomic_load_n(&LoaderPfnPteAddressBase, __ATOMIC_SEQ_CST);
+    if ((Base >> 48) != 0xFFFF || (Base & 7))
+        return nullptr;
+    __atomic_store_n(&CachedPfnPteAddressBase, Base, __ATOMIC_SEQ_CST);
+    return (address) Base;
 }
 
 // PA -> VA through the self-map: read PfnDatabase[PA >> 12].PteAddress, then the PTE's index in the
@@ -371,7 +352,7 @@ address GetVirtualAddress(address PhysicalAddress)
     uint64_t Entry = PfnPteAddressBase + (Pa >> 12) * 0x30;
 
     // The PfnDatabase entry is read directly: this function's own translations are on the validity-walk
-    // path, so a check would recurse. The base itself is pinned by ExtractImm64's shl guard + canonical check
+    // path, so a check would recurse. The base itself is validated by GetPfnPteAddressBase.
     uint64_t PteAddress = *(uint64_t *) Entry;
     if (!PteAddress) return nullptr;
 

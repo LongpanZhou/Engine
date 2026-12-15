@@ -54,5 +54,6 @@ target_link_options(Driver PRIVATE
         -Wl,--gc-sections
         -Wl,--icf=all
         -Wl,--strip-all
+        "-Wl,-Map=${CMAKE_BINARY_DIR}/Driver.map"
         -flto
 )

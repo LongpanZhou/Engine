@@ -14,7 +14,7 @@
 // run: .text RX, writable sections RW/NX, everything else (header, .rdata,
 // .pdata, .reloc, pool padding) R/NX.
 constexpr uint32_t PostboxLayoutMagic = 0x3C9A6F52;   // non-ASCII layout tag
-constexpr uint32_t PostboxLayoutVersion = 1;
+constexpr uint32_t PostboxLayoutVersion = 2;
 constexpr uint32_t PostboxMaxSections = 8;
 
 enum PostboxPageFlags : uint32_t
@@ -42,11 +42,16 @@ struct PostboxImageLayout
     uint64_t ImageBase;             // aligned mapped image base
     uint64_t AllocSize;             // page-rounded pool allocation size
     uint64_t NtoskrnlBase;          // loader-resolved ntoskrnl image base
+    uint64_t PteBase;               // loader-resolved PTE_BASE self-map base
+    uint64_t PfnPteAddressBase;     // loader-resolved PfnDatabase PteAddress column
     PostboxSectionLayout Sections[PostboxMaxSections];
 };
 
 static_assert(sizeof(PostboxSectionLayout) == 16, "section layout changed");
-static_assert(sizeof(PostboxImageLayout) == 0xB0, "image layout changed");
+static_assert(sizeof(PostboxImageLayout) == 0xC0, "image layout changed");
+static_assert(offsetof(PostboxImageLayout, PteBase) == 0x30, "layout PteBase offset changed");
+static_assert(offsetof(PostboxImageLayout, PfnPteAddressBase) == 0x38,
+              "layout PfnPteAddressBase offset changed");
 
 // User-mode addresses must stay below MmUserProbeAddress, not 2^47. Use the
 // tighter bound for every job section and target range check so an address near
@@ -173,9 +178,9 @@ struct PostboxJobConfig
     PostboxImageLayout Layout;      // loader-built image section map
     uint64_t Mac;                   // SipHash-2-4 over the sealed PostboxJobBatch
 };
-static_assert(sizeof(PostboxJobConfig) == 0x110, "job config ABI changed");
+static_assert(sizeof(PostboxJobConfig) == 0x120, "job config ABI changed");
 static_assert(offsetof(PostboxJobConfig, Layout) == 0x58, "job config Layout offset changed");
-static_assert(offsetof(PostboxJobConfig, Mac) == 0x108, "job config tail offset changed");
+static_assert(offsetof(PostboxJobConfig, Mac) == 0x118, "job config tail offset changed");
 
 inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error = nullptr)
 {
@@ -200,7 +205,8 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
     if (!cfg.TargetPid && cfg.TargetCreateTime) return fail();
     if (cfg.Layout.Magic != PostboxLayoutMagic ||
         cfg.Layout.Version != PostboxLayoutVersion ||
-        !cfg.Layout.NtoskrnlBase || !cfg.Layout.ImageBase || !cfg.Layout.AllocSize)
+        !cfg.Layout.NtoskrnlBase || !cfg.Layout.PteBase ||
+        !cfg.Layout.PfnPteAddressBase || !cfg.Layout.ImageBase || !cfg.Layout.AllocSize)
         return fail();
 
     if (error) *error = 0;

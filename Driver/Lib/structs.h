@@ -1365,6 +1365,9 @@ static_assert(offsetof(_EPROCESS, UniqueProcessId) == 0x440, "EPROCESS.UniquePro
 static_assert(offsetof(_EPROCESS, ActiveProcessLinks) == 0x448, "EPROCESS.ActiveProcessLinks offset changed");
 static_assert(offsetof(_EPROCESS, Peb) == 0x550, "EPROCESS.Peb offset changed");
 static_assert(offsetof(_EPROCESS, ImageFileName) == 0x5a8, "EPROCESS.ImageFileName offset changed");
+static_assert(offsetof(_KPROCESS, DirectoryTableBase) == 0x28, "KPROCESS.DirectoryTableBase offset changed");
+static_assert(offsetof(_KPROCESS, UserDirectoryTableBase) == 0x388, "KPROCESS.UserDirectoryTableBase offset changed");
+static_assert(offsetof(_EPROCESS, CreateTime) == 0x468, "EPROCESS.CreateTime offset changed");
 
 // Object manager structures: the layouts behind a named kernel object, so driver-object hiding can be done with
 // raw memory work only, no object-manager routine calls. Layouts are the Windows 10 19041 x64 ones

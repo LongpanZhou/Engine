@@ -1325,6 +1325,58 @@ static void TestFillPostboxImageLayout()
     CHECK(!mapload::FillPostboxImageLayout(badSize, 0, 0, 0, &L));
 }
 
+static void TestExtractPteBasesFromCode()
+{
+    uint8_t code[0x40] = {};
+    const uint64_t pte = 0xFFFFF68000000000ull;
+    const uint64_t pfn = 0xFFFFFA8000000008ull;
+
+    // 48 B8 <pfn> 48 8B 04 D0 48 C1 E0 19 (mov rax, pfn; mov rax,[rax+rdx*8]; shl rax,19h)
+    const size_t pfnOff = 4;
+    code[pfnOff] = 0x48; code[pfnOff + 1] = 0xB8;
+    memcpy(code + pfnOff + 2, &pfn, sizeof(pfn));
+    code[pfnOff + 10] = 0x48; code[pfnOff + 11] = 0x8B;
+    code[pfnOff + 12] = 0x04; code[pfnOff + 13] = 0xD0;
+    code[pfnOff + 14] = 0x48; code[pfnOff + 15] = 0xC1;
+    code[pfnOff + 16] = 0xE0; code[pfnOff + 17] = 0x19;
+
+    // 48 BA <pte> 48 C1 E2 19 (mov rdx, pte; shl rdx,19h)
+    const size_t pteOff = 26;
+    code[pteOff] = 0x48; code[pteOff + 1] = 0xBA;
+    memcpy(code + pteOff + 2, &pte, sizeof(pte));
+    code[pteOff + 10] = 0x48; code[pteOff + 11] = 0xC1;
+    code[pteOff + 12] = 0xE2; code[pteOff + 13] = 0x19;
+
+    uint64_t outPte = 0, outPfn = 0;
+    CHECK(mapload::ExtractPteBasesFromCode(code, sizeof(code), &outPte, &outPfn));
+    CHECK(outPte == pte);
+    CHECK(outPfn == pfn);
+
+    // A non-canonical PTE_BASE value is rejected.
+    uint8_t badPte[0x40];
+    memcpy(badPte, code, sizeof(code));
+    const uint64_t userPte = 0x0000F68000000000ull;
+    memcpy(badPte + pteOff + 2, &userPte, sizeof(userPte));
+    CHECK(!mapload::ExtractPteBasesFromCode(badPte, sizeof(badPte), &outPte, &outPfn));
+
+    // Missing either instruction fails closed.
+    uint8_t noPfn[0x40];
+    memcpy(noPfn, code, sizeof(code));
+    noPfn[pfnOff] = 0;
+    CHECK(!mapload::ExtractPteBasesFromCode(noPfn, sizeof(noPfn), &outPte, &outPfn));
+    uint8_t noPte[0x40];
+    memcpy(noPte, code, sizeof(code));
+    noPte[pteOff] = 0;
+    CHECK(!mapload::ExtractPteBasesFromCode(noPte, sizeof(noPte), &outPte, &outPfn));
+
+    // A different instruction shape must not match.
+    uint8_t wrongGuard[0x40];
+    memcpy(wrongGuard, code, sizeof(code));
+    wrongGuard[pfnOff + 17] = 0x18;
+    wrongGuard[pteOff + 13] = 0x18;
+    CHECK(!mapload::ExtractPteBasesFromCode(wrongGuard, sizeof(wrongGuard), &outPte, &outPfn));
+}
+
 static void TestWorkspaceRootWalk()
 {
     // The walk starts at the executable's directory and returns the parent of
@@ -1436,6 +1488,7 @@ static void RunMaploadUnitTests()
     TestPostboxHash();
     TestResolveDriverPath();
     TestFillPostboxImageLayout();
+    TestExtractPteBasesFromCode();
     TestWorkspaceRootWalk();
 
     TestZeroSectionByName();

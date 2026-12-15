@@ -42,6 +42,8 @@ static PostboxJobConfig MakeValidConfig()
     cfg.Layout.ImageBase = 0xFFFF810000000000ull;
     cfg.Layout.AllocSize = 0xB000;
     cfg.Layout.NtoskrnlBase = 0xFFFFF8012C600000ull;
+    cfg.Layout.PteBase = 0xFFFFF68000000000ull;
+    cfg.Layout.PfnPteAddressBase = 0xFFFFFA8000000008ull;
     cfg.Layout.Sections[0].Rva = 0x1000;
     cfg.Layout.Sections[0].Size = 0xA000;
     cfg.Layout.Sections[0].Flags = PostboxPageRx;
@@ -80,12 +82,12 @@ static void TestAbi()
     CHECK(offsetof(PostboxJobBatch, Jobs) == 0x30);
     CHECK(sizeof(PostboxJobBatch::Jobs) / sizeof(PostboxJobRecord) == PostboxJobMax);
 
-    CHECK(sizeof(PostboxJobConfig) == 0x110);
+    CHECK(sizeof(PostboxJobConfig) == 0x120);
     CHECK(offsetof(PostboxJobConfig, SectionVa) == 0x10);
     CHECK(offsetof(PostboxJobConfig, TargetPid) == 0x20);
     CHECK(offsetof(PostboxJobConfig, Nonce) == 0x30);
     CHECK(offsetof(PostboxJobConfig, Layout) == 0x58);
-    CHECK(offsetof(PostboxJobConfig, Mac) == 0x108);
+    CHECK(offsetof(PostboxJobConfig, Mac) == 0x118);
 
     CHECK(PostboxJobConfigMagic == 0x8F3A27C1);
     CHECK(PostboxJobConfigVersion == 3);
@@ -160,6 +162,8 @@ static void TestConfigValid()
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.Magic = 0; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.Version = PostboxLayoutVersion - 1; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.NtoskrnlBase = 0; }));
+    CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.PteBase = 0; }));
+    CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.PfnPteAddressBase = 0; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.ImageBase = 0; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Layout.AllocSize = 0; }));
 

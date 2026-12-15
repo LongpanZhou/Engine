@@ -48,8 +48,8 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
 }
 
 // The loader applied the final section map before the entry, so this pass only
-// verifies the split on the entry CPU. It has no export-name table, no PTE
-// write, and no global TLB IPI: the job image carries no resolver.
+// verifies the split on the entry CPU. It has no resolver and performs no PTE
+// write or global TLB IPI of its own.
 bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
 {
     PostboxJobFailure = 20;
@@ -76,7 +76,16 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
         return false;
     }
 
+    if ((L.PteBase >> 47) != 0x1FFFF || (L.PteBase & 0xFFF) ||
+        (((L.PteBase >> 39) & 0x1FF) < 0x100) ||
+        (L.PfnPteAddressBase >> 48) != 0xFFFF || (L.PfnPteAddressBase & 7))
+    {
+        PostboxJobFailure = 25;
+        return false;
+    }
+
     MemSetPreStartNtoskrnl(L.NtoskrnlBase);
+    MemSetPreStartKernelBases(L.PteBase, L.PfnPteAddressBase);
 
     const address ImageBase = address((uint64_t) (uintptr_t) &__ImageBase);
     if ((uint64_t) ImageBase != L.ImageBase || (L.ImageBase & 0xFFF) != 0)

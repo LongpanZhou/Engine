@@ -123,19 +123,20 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     // concurrent loader-side write cannot change the batch mid-run.
     PostboxJobConfig Cfg = *Config;
 
-    // The loader-owned page is writable. Erase both copies of the master on
-    // every early return, not just the normal path.
-    auto WipeConfigKey = [&]()
+    // After the stack copy the loader only reads the status word at +0x900 and
+    // owns the KAPC at +0x800, so wipe the whole config struct from the page
+    // now: the master, target binding, nonce, layout and MAC do not stay live
+    // for the batch. The stack copy is wiped on every return path below.
+    auto WipeConfigPage = [&]()
     {
-        PostboxWipe(const_cast<uint8_t*>(Config->Key), sizeof(Config->Key));
-        PostboxWipe(Cfg.Key, sizeof(Cfg.Key));
+        PostboxWipe(const_cast<PostboxJobConfig*>(Config), sizeof(*Config));
     };
 
     uint32_t ConfigError = 0;
     if (!PostboxJobConfigValid(Cfg, &ConfigError))
     {
         PostboxJobFailure = ConfigError ? ConfigError : 40;
-        WipeConfigKey();
+        WipeConfigPage();
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     }
@@ -143,7 +144,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     auto FailEarly = [&](uint32_t Code) -> bool
     {
         PostboxJobFailure = Code;
-        WipeConfigKey();
+        WipeConfigPage();
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     };
@@ -167,12 +168,12 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     // so every batch/data page is resident before the first CR3 copy. A job
     // section with a paged-out page is treated as unmapped (0xC0000101/0x102).
 
-    // Take the master out of both config copies before touching the section.
-    // The loader-owned page is writable; the stack copy is wiped immediately.
+    // Take the master out of the stack copy and wipe the loader-owned page
+    // before touching the section; the stack copy is wiped right after.
     uint8_t Master[32] = {};
     for (uint32_t i = 0; i < sizeof(Master); ++i)
         Master[i] = Cfg.Key[i];
-    WipeConfigKey();
+    WipeConfigPage();
 
     pb::PostboxKeys Keys{};
     pb::DerivePostboxKeys(&Keys, Master);   // wipes Master
