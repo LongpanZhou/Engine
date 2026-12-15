@@ -78,19 +78,20 @@ inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
 // ---------------------------------------------------------------------------
 // Job-only batch ABI.
 //
-// One map, one entry, N jobs, one teardown. The controller owns an unnamed
-// pagefile-backed section containing a PostboxJobBatch plus the job data. The
-// driver runs inline in the loader's own thread, copies
-// the sealed batch to its stack, opens it, executes each job with the in-house
-// CR3 copy, writes the sealed result records back, and returns. No timer, DPC,
-// work item, thread, or state page is created. TargetPid == 0 means the
-// current (loader) process.
+// One map, one entry, N jobs, one teardown. The single-process loader owns an
+// unnamed pagefile-backed section containing a PostboxJobBatch plus the job
+// data. The driver runs inline in the loader's own thread, copies the sealed
+// batch to its stack, opens it, executes each job with the in-house CR3 copy,
+// writes the sealed result records back, and returns. No timer, DPC, work
+// item, thread, or state page is created. TargetPid == 0 means the current
+// (loader) process.
 //
 // Version 2 seals the batch and every data region with ChaCha20 and
 // authenticates the ciphertext batch with SipHash-2-4. The master key is the
-// 32-byte Key field; each hop erases its copy once the child key schedule is
-// derived (see PostboxJobCrypto.h). The section never carries plaintext target
-// VAs, sizes, or read/write data.
+// 32-byte Key field; it lives only on the loader stack and in the user-backed
+// config page, which the driver wipes right after copying it to its stack
+// (PostboxJobCrypto.h). The section never carries plaintext target VAs, sizes,
+// or read/write data.
 // ---------------------------------------------------------------------------
 
 // Non-ASCII tags: the job config/batch must not add a plaintext "PBJ1"/"BJB1"
@@ -103,31 +104,6 @@ constexpr uint64_t PostboxJobDoneMagic = 0xA7C3E91D5B28F064ull;
 constexpr uint32_t PostboxJobMax = 32;
 constexpr uint32_t PostboxJobMaxBytes = 0x10000;         // per job
 constexpr uint32_t PostboxJobSectionMax = 0x100000;      // 1 MiB
-
-// Controller-owned job section. The controller writes this header at offset 0,
-// the PostboxJobBatch at +0x100, and the data regions after +0x1000. The child
-// loader maps the inherited handle and builds the driver config from it.
-constexpr uint32_t PostboxJobSectionMagic = 0x8C4E71B3;
-constexpr uint32_t PostboxJobSectionVersion = 2;
-constexpr uint32_t PostboxJobSectionHeaderBytes = 0x100;
-constexpr uint32_t PostboxJobSectionBatchOffset = 0x100;
-
-struct PostboxJobSectionHeader
-{
-    uint32_t Magic;                 // PostboxJobSectionMagic
-    uint32_t Version;               // PostboxJobSectionVersion
-    uint32_t Count;                 // matches the batch
-    uint32_t Flags;                 // must be 0
-    uint64_t SectionSize;           // total mapped section bytes
-    uint64_t TargetPid;             // nonzero; controller or game process
-    uint64_t TargetCreateTime;      // nonzero
-    uint64_t Nonce;                 // matches the batch/config
-    uint8_t Key[32];                // master key; child zeroes after load
-    uint64_t Mac;                   // SipHash-2-4 over the sealed batch
-    uint8_t Reserved[0x100 - 0x58];
-};
-static_assert(sizeof(PostboxJobSectionHeader) == 0x100,
-              "job section header ABI changed");
 
 enum PostboxJobOp : uint32_t
 {

@@ -115,7 +115,7 @@ inside the mapped driver and are not part of `run-unit-tests.ps1`.
 
 | Area | Why deferred | Suggested approach |
 |---|---|---|
-| Provider/SCM bring-up, global-PTE mapping, APC delivery, and real cross-process job copies | these need a live kernel and the signed provider drivers; the host tests cover only pure validation, layout, and crypto | lab VM + KDNET; run `--job-self` first, then `--job-controller` with a disposable target |
+| Provider/SCM bring-up, global-PTE mapping, APC delivery, and real cross-process job copies | these need a live kernel and the signed provider drivers; the host tests cover only pure validation, layout, and crypto | lab VM + KDNET; run `--job-self` first, then `--job-pid ...` with a disposable target |
 
 ## Adding a test
 
