@@ -175,12 +175,15 @@ extern "C" {
 // Product-path stubs: map.cpp uses the in-house kmap layer, mapped onto the
 // same fake kernel heap.
 namespace mapload { namespace kmap {
-bool Alloc(size_t size, void** user, uint64_t* kva)
+static std::vector<uint8_t> g_LastModes;
+bool Alloc(size_t size, void** user, uint64_t* kva, const uint8_t* modes)
 {
     if (!size || !user || !kva) return false;
     const uint64_t Base = g_Heap.Alloc(size);
     void* Host = g_Heap.Translate(Base, size);
     if (!Host) return false;
+    g_LastModes.clear();
+    if (modes) g_LastModes.assign(modes, modes + size / 0x1000);
     *user = Host;
     *kva = Base;
     return true;
@@ -192,7 +195,6 @@ bool Write(uint64_t kva, const void* data, size_t size)
     std::memcpy(d, data, size);
     return true;
 }
-bool Protect(uint64_t, size_t, uint32_t) { return true; }
 bool Free(uint64_t kva) { g_Heap.Free(kva); return true; }
 bool IsMapped(uint64_t kva) { return g_Heap.Translate(kva, 1) != nullptr; }
 } } // namespace mapload::kmap
@@ -1087,12 +1089,20 @@ static void TestMapImageEndToEnd()
         CHECK(AnyByteNonZero(pub + 0x2A00, 0x80));  // non-job payload keeps exports
     }
 
-    // Global-PTE mapping: kmap-backed, base as-is.
+    // Global-PTE mapping: kmap-backed, base as-is, final per-page protection
+    // modes handed to the single-write mapper.
     g_Heap.Blocks.clear();
     g_Heap.Next = 0xFFFFF80000000333ull;
     CHECK(mapload::mapper::MapImage(file, &base, &entry, true, &allocBase, &allocSize,
                                     true, true, nullptr));
     CHECK(base == 0xFFFFF80000000333ull);
+    CHECK(mapload::kmap::g_LastModes.size() == 3);
+    if (mapload::kmap::g_LastModes.size() == 3)
+    {
+        CHECK(mapload::kmap::g_LastModes[0] == PostboxPageRNx);   // header page
+        CHECK(mapload::kmap::g_LastModes[1] == PostboxPageRx);    // .text
+        CHECK(mapload::kmap::g_LastModes[2] == PostboxPageRNx);   // .reloc/.pdata/.rdata
+    }
 }
 
 static void TestMapImageValidation()

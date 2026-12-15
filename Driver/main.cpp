@@ -54,14 +54,15 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         return static_cast<win::ntstatus>(0xC0000001);
     }
 
-    // The loader mapped the job image into global-PTE pages and applied the
-    // section map before entry; this pass verifies that split on the entry CPU.
-    // Failure is fail-closed; wipe the key now because the loader only frees the
-    // config page after the entry returns.
+    // The loader mapped the job image into global-PTE pages with final PTE
+    // permissions before entry; this pass verifies that split on the entry CPU.
+    // Failure is fail-closed; wipe the whole config (derived keys, target
+    // binding, layout, MAC) now because the loader only frees the page after
+    // the entry returns.
     print(INFO("DriverEntry: step 0.1 ProtectImageSectionsLayout()"));
     if (!ProtectImageSectionsLayout(&JobConfig->Layout))
     {
-        PostboxWipe(const_cast<uint8_t*>(JobConfig->Key), sizeof(JobConfig->Key));
+        PostboxWipe(const_cast<PostboxJobConfig*>(JobConfig), sizeof(*JobConfig));
         print(ERROR("DriverEntry: ProtectImageSectionsLayout failed, returning 0xC0000001"));
         return static_cast<win::ntstatus>(
             0xC0000000u | (PostboxJobFailure ? PostboxJobFailure : 20u));

@@ -80,8 +80,8 @@ test output.
 
 | Product | Tests pin |
 |---|---|
-| `PostboxJobConfig` / `PostboxJobBatch` | struct sizes and field offsets, section-header layout, magic/version values, `PostboxJobMax`/`PostboxJobMaxBytes`/`PostboxJobSectionMax` |
-| `PostboxJobConfigValid` / `PostboxJobBatchValid` | every reject branch (magic/version/reserved, pid/create-time pair, section VA/size bounds, count, layout, job op/size/range/data offset) and the exact accept edges, including the full 32-byte key check; validation is pure |
+| `PostboxJobConfig` / `PostboxJobBatch` | struct sizes and field offsets, derived key schedule layout, magic/version values, `PostboxJobMax`/`PostboxJobMaxBytes`/`PostboxJobSectionMax` |
+| `PostboxJobConfigValid` / `PostboxJobBatchValid` | every reject branch (magic/version/reserved, pid/create-time pair, buffer VA/size bounds, count, layout, job op/size/range/data offset) and the exact accept edges, including nonzero derived ChaCha/SipHash key checks; validation is pure |
 | `PostboxJobCrypto.h` | SipHash key/body sensitivity; `JobBatchMac` stability and tamper detection; `JobCryptBatch`/`JobCryptData` round trips, request/result domain separation, chunked-keystream continuity; end-to-end seal/authenticate/open/validate flow |
 
 ### Kernel DEBUG self-tests (`#ifdef DEBUG` in `Engine-ci/Driver`)

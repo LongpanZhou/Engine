@@ -32,8 +32,12 @@ static PostboxJobConfig MakeValidConfig()
     cfg.TargetPid = 1234;
     cfg.TargetCreateTime = 0x1122334455667788ull;
     cfg.Nonce = 0x99AABBCCDDEEFF00ull;
-    for (uint32_t i = 0; i < sizeof(cfg.Key); ++i)
-        cfg.Key[i] = static_cast<uint8_t>(i + 1);
+    for (uint32_t i = 0; i < sizeof(cfg.ChaChaKey); ++i)
+        cfg.ChaChaKey[i] = static_cast<uint8_t>(i + 1);
+    for (uint32_t i = 0; i < sizeof(cfg.SipKey0); ++i)
+        cfg.SipKey0[i] = static_cast<uint8_t>(i + 0x21);
+    for (uint32_t i = 0; i < sizeof(cfg.SipKey1); ++i)
+        cfg.SipKey1[i] = static_cast<uint8_t>(i + 0x31);
     cfg.Mac = 0x123456789ABCDEF0ull;
     cfg.Layout.Magic = PostboxLayoutMagic;
     cfg.Layout.Version = PostboxLayoutVersion;
@@ -82,15 +86,18 @@ static void TestAbi()
     CHECK(offsetof(PostboxJobBatch, Jobs) == 0x30);
     CHECK(sizeof(PostboxJobBatch::Jobs) / sizeof(PostboxJobRecord) == PostboxJobMax);
 
-    CHECK(sizeof(PostboxJobConfig) == 0x120);
+    CHECK(sizeof(PostboxJobConfig) == 0x140);
     CHECK(offsetof(PostboxJobConfig, SectionVa) == 0x10);
     CHECK(offsetof(PostboxJobConfig, TargetPid) == 0x20);
     CHECK(offsetof(PostboxJobConfig, Nonce) == 0x30);
-    CHECK(offsetof(PostboxJobConfig, Layout) == 0x58);
-    CHECK(offsetof(PostboxJobConfig, Mac) == 0x118);
+    CHECK(offsetof(PostboxJobConfig, ChaChaKey) == 0x38);
+    CHECK(offsetof(PostboxJobConfig, SipKey0) == 0x58);
+    CHECK(offsetof(PostboxJobConfig, SipKey1) == 0x68);
+    CHECK(offsetof(PostboxJobConfig, Layout) == 0x78);
+    CHECK(offsetof(PostboxJobConfig, Mac) == 0x138);
 
     CHECK(PostboxJobConfigMagic == 0x8F3A27C1);
-    CHECK(PostboxJobConfigVersion == 3);
+    CHECK(PostboxJobConfigVersion == 4);
     CHECK(PostboxJobBatchMagic == 0x9B4D62E5);
     CHECK(PostboxJobBatchVersion == 2);
     CHECK(PostboxJobDoneMagic == 0xA7C3E91D5B28F064ull);
@@ -121,7 +128,8 @@ static void TestConfigValid()
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Magic = 0; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Version = PostboxJobConfigVersion - 1; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Reserved = 1; }));
-    CHECK(IsInvalid([](PostboxJobConfig& c) { memset(c.Key, 0, sizeof(c.Key)); }));
+    CHECK(IsInvalid([](PostboxJobConfig& c) { memset(c.ChaChaKey, 0, sizeof(c.ChaChaKey)); }));
+    CHECK(IsInvalid([](PostboxJobConfig& c) { memset(c.SipKey0, 0, sizeof(c.SipKey0)); }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.SectionVa = 0; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.SectionVa = 0x1004; }));   // unaligned
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.SectionSize = 0; }));
@@ -167,9 +175,9 @@ static void TestConfigValid()
         c.TargetCreateTime = 0;
     }));
     CHECK(IsValid([](PostboxJobConfig& c) {
-        // v2 validates the full 32-byte master, not the v1 16-byte prefix.
-        memset(c.Key, 0, sizeof(c.Key));
-        c.Key[31] = 1;
+        // Validation requires only the first byte of the ChaCha key to be nonzero.
+        memset(c.ChaChaKey, 0, sizeof(c.ChaChaKey));
+        c.ChaChaKey[0] = 1;
     }));
     {
         PostboxJobConfig ok = MakeValidConfig();
@@ -365,13 +373,10 @@ static void TestJobCrypto()
 static void TestBatchSealFlow()
 {
     PostboxJobConfig cfg = MakeValidConfig();
-    for (uint32_t i = 0; i < 32; ++i)
-        cfg.Key[i] = static_cast<uint8_t>(0xA0 + i);
-
     pb::PostboxKeys keys{};
-    uint8_t masterCopy[32] = {};
-    memcpy(masterCopy, cfg.Key, sizeof(masterCopy));
-    pb::DerivePostboxKeys(&keys, masterCopy);
+    memcpy(keys.ChaChaKey, cfg.ChaChaKey, sizeof(keys.ChaChaKey));
+    memcpy(keys.SipKey0, cfg.SipKey0, sizeof(keys.SipKey0));
+    memcpy(keys.SipKey1, cfg.SipKey1, sizeof(keys.SipKey1));
 
     PostboxJobBatch request = MakeValidBatch(cfg);
     const PostboxJobBatch plain = request;

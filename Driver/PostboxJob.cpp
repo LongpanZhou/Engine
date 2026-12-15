@@ -1,18 +1,18 @@
 // Job-only batch: one map, one entry, N jobs, one teardown.
 //
-// Included by main.cpp for the job-only driver. The controller owns an
-// unnamed pagefile-backed section containing a sealed PostboxJobBatch and the
-// sealed job data. The driver runs inline in the entry thread, copies the
-// ciphertext batch to its stack, authenticates it, opens it, executes each job
-// with the in-house CR3 CopyVirtualMemory path, seals the results back into the
-// section, and returns. There is no timer, DPC, work item, thread, or state
-// page. The image is freed by the loader after the entry returns.
+// Included by main.cpp for the job-only driver. The single-process loader owns
+// a private staging buffer containing a sealed PostboxJobBatch and the sealed
+// job data. The driver runs inline in the entry thread, copies the ciphertext
+// batch to its stack, authenticates it, opens it, executes each job with the
+// in-house CR3 CopyVirtualMemory path, seals the results back into the buffer,
+// and returns. There is no timer, DPC, work item, thread, or state page. The
+// image is freed by the loader after the entry returns.
 //
 // Version 2 transport: the batch and each data region are ChaCha20-sealed, and
-// the batch ciphertext is authenticated with SipHash-2-4. The 32-byte master in
-// the config page is copied to the stack, the page copy and the stack copy are
-// then zeroed, and only the derived key schedule survives on the transient
-// entry stack (PostboxJobCrypto.h).
+// the batch ciphertext is authenticated with SipHash-2-4. The config page holds
+// only the loader-derived key schedule (never the master): it is copied to the
+// stack and the page copy is wiped immediately, and the stack copy is wiped on
+// every return path (PostboxJobCrypto.h).
 //
 // TargetPid == 0 means the current (loader) process. Cross-process batches
 // resolve the target by walking ActiveProcessLinks from the current process;
@@ -119,24 +119,18 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     PostboxJobFailure = 40;
     if (!Config) return false;
 
-    // The config page is kernel memory owned by the loader. Copy it first so a
-    // concurrent loader-side write cannot change the batch mid-run.
+    // The config page is kernel memory owned by the loader. Copy it first, then
+    // wipe the whole page struct immediately: the loader only reads the status
+    // word at +0x900 and owns the KAPC at +0x800, so the derived key schedule,
+    // target binding, nonce, layout and MAC do not stay live for the batch.
+    // The stack copy is wiped on every return path below.
     PostboxJobConfig Cfg = *Config;
-
-    // After the stack copy the loader only reads the status word at +0x900 and
-    // owns the KAPC at +0x800, so wipe the whole config struct from the page
-    // now: the master, target binding, nonce, layout and MAC do not stay live
-    // for the batch. The stack copy is wiped on every return path below.
-    auto WipeConfigPage = [&]()
-    {
-        PostboxWipe(const_cast<PostboxJobConfig*>(Config), sizeof(*Config));
-    };
+    PostboxWipe(const_cast<PostboxJobConfig*>(Config), sizeof(*Config));
 
     uint32_t ConfigError = 0;
     if (!PostboxJobConfigValid(Cfg, &ConfigError))
     {
         PostboxJobFailure = ConfigError ? ConfigError : 40;
-        WipeConfigPage();
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     }
@@ -144,7 +138,6 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     auto FailEarly = [&](uint32_t Code) -> bool
     {
         PostboxJobFailure = Code;
-        WipeConfigPage();
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     };
@@ -168,15 +161,15 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     // so every batch/data page is resident before the first CR3 copy. A job
     // section with a paged-out page is treated as unmapped (0xC0000101/0x102).
 
-    // Take the master out of the stack copy and wipe the loader-owned page
-    // before touching the section; the stack copy is wiped right after.
-    uint8_t Master[32] = {};
-    for (uint32_t i = 0; i < sizeof(Master); ++i)
-        Master[i] = Cfg.Key[i];
-    WipeConfigPage();
-
+    // The loader already derived the key schedule; copy it to the stack and
+    // drop the config copy. No master key ever reaches the driver.
     pb::PostboxKeys Keys{};
-    pb::DerivePostboxKeys(&Keys, Master);   // wipes Master
+    static_assert(sizeof(Keys.ChaChaKey) == sizeof(Cfg.ChaChaKey), "key layout changed");
+    static_assert(sizeof(Keys.SipKey0) == sizeof(Cfg.SipKey0), "key layout changed");
+    static_assert(sizeof(Keys.SipKey1) == sizeof(Cfg.SipKey1), "key layout changed");
+    memcpy(Keys.ChaChaKey, Cfg.ChaChaKey, sizeof(Keys.ChaChaKey));
+    memcpy(Keys.SipKey0, Cfg.SipKey0, sizeof(Keys.SipKey0));
+    memcpy(Keys.SipKey1, Cfg.SipKey1, sizeof(Keys.SipKey1));
 
     PostboxJobBatch Batch{};
     uint8_t Chunk[PostboxJobChunkBytes] = {};
@@ -185,7 +178,6 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     {
         PostboxJobFailure = Code;
         PostboxWipe(&Keys, sizeof(Keys));
-        PostboxWipe(Master, sizeof(Master));
         PostboxWipe(Chunk, sizeof(Chunk));
         PostboxWipe(&Batch, sizeof(Batch));
         PostboxWipe(&Cfg, sizeof(Cfg));
@@ -345,7 +337,6 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     PostboxWipe(&Keys, sizeof(Keys));
     PostboxWipe(&Batch, sizeof(Batch));
     PostboxWipe(&Cfg, sizeof(Cfg));
-    PostboxWipe(Master, sizeof(Master));
 
     PostboxJobFailure = AllOk ? 0 : 46;
     return AllOk;

@@ -87,17 +87,16 @@ inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
 // (loader) process.
 //
 // Version 2 seals the batch and every data region with ChaCha20 and
-// authenticates the ciphertext batch with SipHash-2-4. The master key is the
-// 32-byte Key field; it lives only on the loader stack and in the user-backed
-// config page, which the driver wipes right after copying it to its stack
-// (PostboxJobCrypto.h). The section never carries plaintext target VAs, sizes,
-// or read/write data.
+// authenticates the ciphertext batch with SipHash-2-4. The loader derives the
+// key schedule from the master on its own stack and passes only the derived
+// keys in the config page; the driver consumes and wipes them (PostboxJobCrypto.h).
+// The staging buffer never carries plaintext target VAs, sizes, or data.
 // ---------------------------------------------------------------------------
 
 // Non-ASCII tags: the job config/batch must not add a plaintext "PBJ1"/"BJB1"
 // signature to the image or the section.
 constexpr uint32_t PostboxJobConfigMagic = 0x8F3A27C1;
-constexpr uint32_t PostboxJobConfigVersion = 3;
+constexpr uint32_t PostboxJobConfigVersion = 4;
 constexpr uint32_t PostboxJobBatchMagic = 0x9B4D62E5;
 constexpr uint32_t PostboxJobBatchVersion = 2;
 constexpr uint64_t PostboxJobDoneMagic = 0xA7C3E91D5B28F064ull;
@@ -150,13 +149,18 @@ struct PostboxJobConfig
     uint64_t TargetPid;             // 0 = current process
     uint64_t TargetCreateTime;      // 0 = do not verify
     uint64_t Nonce;                 // binds this config to the batch
-    uint8_t Key[32];                // master key; driver derives and wipes
+    uint8_t ChaChaKey[32];          // derived ChaCha20 key; driver consumes and wipes
+    uint8_t SipKey0[16];            // derived SipHash-2-4 key
+    uint8_t SipKey1[16];            // derived second SipHash key (reserved)
     PostboxImageLayout Layout;      // loader-built image section map
     uint64_t Mac;                   // SipHash-2-4 over the sealed PostboxJobBatch
 };
-static_assert(sizeof(PostboxJobConfig) == 0x120, "job config ABI changed");
-static_assert(offsetof(PostboxJobConfig, Layout) == 0x58, "job config Layout offset changed");
-static_assert(offsetof(PostboxJobConfig, Mac) == 0x118, "job config tail offset changed");
+static_assert(sizeof(PostboxJobConfig) == 0x140, "job config ABI changed");
+static_assert(offsetof(PostboxJobConfig, ChaChaKey) == 0x38, "job config ChaChaKey offset changed");
+static_assert(offsetof(PostboxJobConfig, SipKey0) == 0x58, "job config SipKey0 offset changed");
+static_assert(offsetof(PostboxJobConfig, SipKey1) == 0x68, "job config SipKey1 offset changed");
+static_assert(offsetof(PostboxJobConfig, Layout) == 0x78, "job config Layout offset changed");
+static_assert(offsetof(PostboxJobConfig, Mac) == 0x138, "job config tail offset changed");
 
 inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error = nullptr)
 {
@@ -166,7 +170,9 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
         return fail();
     if (cfg.Reserved != 0) return fail();
 
-    if (!PostboxKeyNonZero(cfg.Key, sizeof(cfg.Key))) return fail();
+    if (!PostboxKeyNonZero(cfg.ChaChaKey, sizeof(cfg.ChaChaKey)) ||
+        !PostboxKeyNonZero(cfg.SipKey0, sizeof(cfg.SipKey0)))
+        return fail();
 
     if (!cfg.SectionVa || !cfg.SectionSize || (cfg.SectionVa & 7)) return fail();
     if (cfg.SectionSize < sizeof(PostboxJobBatch) || cfg.SectionSize > PostboxJobSectionMax)

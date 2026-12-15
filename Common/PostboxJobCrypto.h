@@ -7,11 +7,10 @@
 // authenticates the ciphertext so a memory scanner sees no plaintext target
 // VAs, job sizes, or read/write data.
 //
-// Key schedule: the 32-byte master in the section header / job config is run
-// through pb::DerivePostboxKeys. The child copies the master into the kernel
-// config page, zeroes its stack copy and the section-header copy, and then
-// drops its stack master. The driver derives the subkeys, wipes both config
-// copies, and keeps only the transient stack key schedule.
+// Key schedule: the loader derives the schedule with pb::DerivePostboxKeys on
+// its own stack, wipes the master there, and puts only the derived schedule in
+// the config page. The driver copies the schedule to its stack, wipes the page
+// immediately, and wipes the stack copy on every return path.
 //
 // Nonces are domain-separated 12-byte values built from the 64-bit batch nonce:
 //   request batch  -> kJobBatchRequestDomain
