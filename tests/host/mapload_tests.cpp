@@ -941,7 +941,7 @@ static void TestInHouseFormat()
 // ===========================================================================
 
 // A complete PE32+ image for MapImage: headers, .text (DIR64 target + one
-// ntoskrnl import), .reloc (one DIR64), .pdata (nonzero), .rdata (zero-filled).
+// ntoskrnl import), .reloc (one DIR64), .pdata (nonzero), .rdata (export payload).
 // Layout:
 //   file 0x000..0x400 headers, .text raw @0x400, .reloc @0x600, .pdata @0x800,
 //   .rdata @0xA00; SizeOfImage 0x3000, SizeOfHeaders 0x400, entry 0x1000.
@@ -966,6 +966,7 @@ static std::vector<uint8_t> BuildMapImagePe()
     nt->OptionalHeader.AddressOfEntryPoint = 0x1000;
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC] = {0x2000, 0x10};
     nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] = {0x1100, 40};
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT] = {0x2A00, 0x80};
 
     auto* sec = IMAGE_FIRST_SECTION(nt);
     memcpy(sec[0].Name, ".text", 6);
@@ -1024,6 +1025,9 @@ static std::vector<uint8_t> BuildMapImagePe()
     // .pdata: nonzero payload that StripPdata must zero
     memset(f.data() + 0x800, 0xAA, 0x100);
 
+    // .rdata: export directory payload that the job strip pass must zero
+    memset(f.data() + 0xA00, 0x55, 0x80);
+
     return f;
 }
 
@@ -1066,6 +1070,7 @@ static void TestMapImageEndToEnd()
 
         CHECK(AllBytesZero(pub + 0x2000, 0x200));
         CHECK(AllBytesZero(pub + 0x2800, 0x100));   // StripPdata = true
+        CHECK(AllBytesZero(pub + 0x2A00, 0x80));    // job export metadata stripped
     }
 
     // Unaligned mode (pool-backed payloads): raw base used as-is; .pdata kept.
@@ -1079,6 +1084,7 @@ static void TestMapImageEndToEnd()
     if (pub)
     {
         CHECK(AnyByteNonZero(pub + 0x2800, 0x100));
+        CHECK(AnyByteNonZero(pub + 0x2A00, 0x80));  // non-job payload keeps exports
     }
 
     // Global-PTE mapping: kmap-backed, base as-is.

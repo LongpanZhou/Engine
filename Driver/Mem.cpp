@@ -171,17 +171,27 @@ bool CopyVirtualMemory(address SrcAddress, cr3 SrcCR3, address DestAddress, cr3 
     // One page per iteration: AccessVirtualMemory walks and maps once per call, so a 4 KB chunk costs one
     // walk+map per side instead of four. Costs 4 KB of the ~24 KB x64 kernel stack
     char buffer[0x1000];
+    bool ok = true;
     while (Size)
     {
         uint32_t Chunk = Size < sizeof(buffer) ? Size : (uint32_t) sizeof(buffer);
-        if (!AccessVirtualMemory(SrcAddress, SrcCR3, (void *) buffer, Chunk, false)) return false;
-        if (!AccessVirtualMemory(DestAddress, DestCR3, (void *) buffer, Chunk, true)) return false;
+        if (!AccessVirtualMemory(SrcAddress, SrcCR3, (void *) buffer, Chunk, false) ||
+            !AccessVirtualMemory(DestAddress, DestCR3, (void *) buffer, Chunk, true))
+        {
+            ok = false;
+            break;
+        }
 
         SrcAddress = address((uint64_t) SrcAddress + Chunk);
         DestAddress = address((uint64_t) DestAddress + Chunk);
         Size -= Chunk;
     }
-    return true;
+
+    // The buffer holds the last copied chunk; wipe it before return so job data
+    // does not remain on the kernel stack. The volatile store keeps the wipe.
+    volatile char* Wipe = buffer;
+    for (size_t i = 0; i < sizeof(buffer); ++i) Wipe[i] = 0;
+    return ok;
 }
 
 // MmIsAddressValid equivalent: the walk succeeds only when every level is present

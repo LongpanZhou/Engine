@@ -56,12 +56,14 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         return static_cast<win::ntstatus>(0xC0000001);
     }
 
-    // The image is published as one RWX pool block. Apply the loader-supplied
-    // section map before running any job. Failure is fail-closed; the loader
-    // zeroes and frees the image when the entry returns an error.
+    // The loader mapped the job image into global-PTE pages and applied the
+    // section map before entry; this pass verifies that split on the entry CPU.
+    // Failure is fail-closed; wipe the key now because the loader only frees the
+    // config page after the entry returns.
     print(INFO("DriverEntry: step 0.1 ProtectImageSectionsLayout()"));
     if (!ProtectImageSectionsLayout(&JobConfig->Layout))
     {
+        PostboxWipe(const_cast<uint8_t*>(JobConfig->Key), sizeof(JobConfig->Key));
         print(ERROR("DriverEntry: ProtectImageSectionsLayout failed, returning 0xC0000001"));
         return static_cast<win::ntstatus>(
             0xC0000000u | (PostboxJobFailure ? PostboxJobFailure : 20u));
