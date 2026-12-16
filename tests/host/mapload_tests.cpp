@@ -51,6 +51,7 @@
 #include "../../../mapload/controller/config.h"
 #include "../../../mapload/controller/inhouse_format.h"
 #include "../../../mapload/controller/pure.h"
+#include "../../../mapload/mapper/orphan_sweep.h"
 
 // --- Host stubs ----------------------------------------------------------
 // map.cpp/config.cpp call Log() directly; the tests never exercise the
@@ -1481,6 +1482,142 @@ static void TestZeroSectionByName()
           == 0x10);
 }
 
+static void TestOrphanSweepHelpers()
+{
+    using namespace mapload::orphan;
+
+    // Runtime SystemVaRegions validation: canonical 512GB-aligned base and
+    // aligned nonzero size, capped at 16TB. The 512GB view region is valid.
+    uint64_t base = 0, size = 0;
+    CHECK(NormalizeSystemViewRange(0xFFFFF00000000000ull, 0x100000000000ull,
+                                   &base, &size));
+    CHECK(base == 0xFFFFF00000000000ull && size == 0x100000000000ull);
+    CHECK(NormalizeSystemViewRange(0xFFFFF80000000000ull, 0x8000000000ull,
+                                   &base, &size));
+    CHECK(base == 0xFFFFF80000000000ull && size == 0x8000000000ull);
+    CHECK(!NormalizeSystemViewRange(0xFFFFF00000001000ull, 0x100000000000ull,
+                                    &base, &size));
+    CHECK(!NormalizeSystemViewRange(0xFFFFF00000000000ull, 0x4000000000ull,
+                                    &base, &size));
+    CHECK(!NormalizeSystemViewRange(0x0000000000000000ull, 0x100000000000ull,
+                                    &base, &size));
+
+    // Region selection uses the runtime PXE type byte (0x0C for system views),
+    // not a fixed region index.
+    uint64_t pairs[kSystemVaRegionCount * 2] = {};
+    uint8_t types[0x100] = {};
+    pairs[2 * 3] = 0xFFFFD00000000000ull;
+    pairs[2 * 3 + 1] = 0x100000000000ull;
+    pairs[2 * 12] = 0xFFFFF80000000000ull;
+    pairs[2 * 12 + 1] = 0x8000000000ull;
+    const uint64_t pxe3 = (pairs[2 * 3] >> 39) & 0x1FFull;
+    const uint64_t pxe12 = (pairs[2 * 12] >> 39) & 0x1FFull;
+    types[pxe3 - 0x100] = 9;
+    types[pxe12 - 0x100] = kSystemViewVaType;
+    CHECK(SelectSystemViewRegion(pairs, types, kSystemVaRegionCount, &base, &size));
+    CHECK(base == 0xFFFFF80000000000ull && size == 0x8000000000ull);
+    types[pxe12 - 0x100] = 9;
+    CHECK(!SelectSystemViewRegion(pairs, types, kSystemVaRegionCount, &base, &size));
+
+    // Live self-map bases derived from MmPteBase. The first vector is the
+    // documented static default; the second is a live 19045 guest value.
+    uint64_t pde = 0, ppe = 0, pxe = 0;
+    CHECK(DeriveSelfMapBases(0xFFFFF68000000000ull, &pde, &ppe, &pxe));
+    CHECK(pde == 0xFFFFF6FB40000000ull);
+    CHECK(ppe == 0xFFFFF6FB7DA00000ull);
+    CHECK(pxe == 0xFFFFF6FB7DBED000ull);
+    CHECK(DeriveSelfMapBases(0xFFFF890000000000ull, &pde, &ppe, &pxe));
+    CHECK(pde == 0xFFFF894480000000ull);
+    CHECK(ppe == 0xFFFF8944A2400000ull);
+    CHECK(pxe == 0xFFFF8944A2512000ull);
+    CHECK(!DeriveSelfMapBases(0x0000000000001000ull, &pde, &ppe, &pxe));
+
+    constexpr uint64_t kPteBase = 0xFFFFF68000000000ull;
+    constexpr uint64_t kPdeBase = 0xFFFFF6FB40000000ull;
+    constexpr uint64_t kPpeBase = 0xFFFFF6FB7DA00000ull;
+    constexpr uint64_t kPxeBase = 0xFFFFF6FB7DBED000ull;
+    constexpr uint64_t kVa = 0xFFFFF807F4300000ull;
+    CHECK(PteEntryVa(kPteBase, kVa) == 0xFFFFF6FC03FA1800ull);
+    CHECK(PdeEntryVa(kPdeBase, kVa) == 0xFFFFF6FB7E01FD08ull);
+    CHECK(PpeEntryVa(kPpeBase, kVa) == 0xFFFFF6FB7DBF00F8ull);
+    CHECK(PxeEntryVa(kPxeBase, kVa) == 0xFFFFF6FB7DBEDF80ull);
+    CHECK((PteTablePageVa(kPteBase, 0xFFFFF807F4200000ull) & 0xFFF) == 0);
+    CHECK((PdeTablePageVa(kPdeBase, 0xFFFFF807C0000000ull) & 0xFFF) == 0);
+    CHECK((PpeTablePageVa(kPpeBase, 0xFFFFF80000000000ull) & 0xFFF) == 0);
+
+    const uint64_t rangeBase = 0xFFFFF00000000000ull;
+    const uint64_t rangeSize = 0x100000000000ull;
+    CHECK(CandidateInRange(rangeBase + 0x100000, 0x8000,
+                           rangeBase, rangeSize));
+    CHECK(!CandidateInRange(rangeBase - 0x1000, 0x8000,
+                            rangeBase, rangeSize));
+    CHECK(!CandidateInRange(rangeBase + 0x1001, 0x8000,
+                            rangeBase, rangeSize));
+    CHECK(!CandidateInRange(rangeBase + rangeSize - 0x1000, 0x8000,
+                            rangeBase, rangeSize));
+
+    // Minimal PE32+ image with one executable section covering two full pages.
+    std::vector<uint8_t> file(0x2400, 0);
+    const uint32_t ntOff = 0x80;
+    const uint32_t optOff = ntOff + 4 + 20;
+    const uint32_t secOff = optOff + 0xF0;
+    const uint16_t mz = 0x5A4D;
+    const uint32_t peSig = 0x00004550u;
+    const uint16_t machine = 0x8664, nsec = 1, optSize = 0xF0;
+    const uint16_t magic = 0x20B;
+    memcpy(file.data(), &mz, 2);
+    memcpy(file.data() + 0x3C, &ntOff, 4);
+    memcpy(file.data() + ntOff, &peSig, 4);
+    memcpy(file.data() + ntOff + 4, &machine, 2);
+    memcpy(file.data() + ntOff + 6, &nsec, 2);
+    memcpy(file.data() + ntOff + 20, &optSize, 2);
+    memcpy(file.data() + optOff, &magic, 2);
+    const uint32_t entryRva = 0x1010, imageSize = 0x4000, headersSize = 0x400;
+    memcpy(file.data() + optOff + 16, &entryRva, 4);
+    memcpy(file.data() + optOff + 56, &imageSize, 4);
+    memcpy(file.data() + optOff + 60, &headersSize, 4);
+    const uint32_t virtualSize = 0x2000, rva = 0x1000, rawSize = 0x2000,
+                   rawPtr = 0x400, chars = 0x60000020;
+    memcpy(file.data() + secOff + 8, &virtualSize, 4);
+    memcpy(file.data() + secOff + 12, &rva, 4);
+    memcpy(file.data() + secOff + 16, &rawSize, 4);
+    memcpy(file.data() + secOff + 20, &rawPtr, 4);
+    memcpy(file.data() + secOff + 36, &chars, 4);
+    for (size_t i = 0; i < 0x2000; ++i)
+        file[rawPtr + i] = static_cast<uint8_t>(0x40 + (i & 0x3F));
+
+    ImageProfile profile{};
+    CHECK(BuildImageProfile(file, &profile));
+    CHECK(profile.EntryRva == entryRva);
+    CHECK(profile.ImageSize == imageSize);
+    CHECK(profile.SectionCount == 1);
+    CHECK(profile.EntryBytesSize == kEntryPrefixBytes);
+    CHECK(profile.ExecPageCount == 2);
+    CHECK(profile.ExecPages[0].Rva == 0x1000);
+    CHECK(profile.ExecPages[1].Rva == 0x2000);
+    CHECK(profile.ExecPages[0].Hash ==
+          Fnv1a64(file.data() + rawPtr, 0x1000));
+
+    uint8_t header[0x1000] = {};
+    memcpy(header, file.data(), headersSize);
+    CHECK(ValidateOrphanHeader(header, sizeof(header), profile));
+    uint32_t bad = 0x1020;
+    memcpy(header + optOff + 16, &bad, 4);
+    CHECK(!ValidateOrphanHeader(header, sizeof(header), profile));
+    memcpy(header + optOff + 16, &entryRva, 4);
+    memcpy(header + optOff + 56, &bad, 4);
+    CHECK(!ValidateOrphanHeader(header, sizeof(header), profile));
+
+    uint8_t entryPage[0x1000] = {};
+    memcpy(entryPage, file.data() + rawPtr, sizeof(entryPage));
+    CHECK(ValidateOrphanEntry(entryPage, sizeof(entryPage), profile));
+    entryPage[entryRva & 0xFFF] ^= 1;
+    CHECK(!ValidateOrphanEntry(entryPage, sizeof(entryPage), profile));
+
+    file[0] = 0;
+    CHECK(!BuildImageProfile(file, &profile));
+}
+
 static void RunMaploadUnitTests()
 {
     TestRangeInImage();
@@ -1518,6 +1655,7 @@ static void RunMaploadUnitTests()
     TestWorkspaceRootWalk();
 
     TestZeroSectionByName();
+    TestOrphanSweepHelpers();
 }
 
 int main()

@@ -14,6 +14,16 @@ uint32_t PostboxJobFailure = 0;
 
 extern "C" _IMAGE_DOS_HEADER __ImageBase;
 
+// Taking &__ImageBase as a C address materializes an absolute .refptr slot in
+// .rdata and a DIR64 relocation. A RIP-relative LEA yields the same runtime
+// image base with no absolute pointer in the image.
+static uint64_t RuntimeImageBase()
+{
+    uint64_t Base;
+    __asm__("leaq __ImageBase(%%rip), %0" : "=r"(Base));
+    return Base;
+}
+
 static void PostboxWipe(void* Data, size_t Size)
 {
     if (!Data) return;
@@ -89,7 +99,7 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
     MemSetPreStartNtoskrnl(L.NtoskrnlBase);
     MemSetPreStartKernelBases(L.PteBase, L.PfnPteAddressBase);
 
-    const address ImageBase = address((uint64_t) (uintptr_t) &__ImageBase);
+    const address ImageBase = address(RuntimeImageBase());
     if ((uint64_t) ImageBase != L.ImageBase || (L.ImageBase & 0xFFF) != 0)
     {
         print(ERROR("PostboxJob: image base mismatch (runtime %p, layout %p)"),
