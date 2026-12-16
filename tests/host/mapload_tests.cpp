@@ -1493,6 +1493,17 @@ static void TestOrphanSweepHelpers()
     CHECK(!ShouldSweepOrphans(false, true));
     CHECK(!ShouldSweepOrphans(false, false));
 
+    // Bounded batch slot guard matches the per-page reserve semantics for the
+    // first and last page of a batch.
+    constexpr uint32_t kFloor = kSlotReserve + kSlotPerReadMargin;
+    CHECK(!BatchSlotsAvailable(kFloor, 1));
+    CHECK(BatchSlotsAvailable(kFloor + 1, 1));
+    CHECK(!BatchSlotsAvailable(kFloor + 1, 2));
+    CHECK(BatchSlotsAvailable(kFloor + 2, 2));
+    CHECK(BatchSlotsAvailable(kFloor + 32, 32));
+    CHECK(!BatchSlotsAvailable(kFloor + 31, 32));
+    CHECK(!BatchSlotsAvailable(0, 1));
+
     // Runtime SystemVaRegions validation: canonical 512GB-aligned base and
     // aligned nonzero size, capped at 16TB. The 512GB view region is valid.
     uint64_t base = 0, size = 0;
