@@ -9,10 +9,11 @@
 // Key schedule:
 //
 //   master[32] --ChaCha20 block, counter 0, zero nonce--> 64 bytes
-//       chachaKey[32] | sipKey0[16] | reserved sipKey1[16]
+//       chachaKey[32] | sipKey0[16] | sipKey1[16]
 //
-// The job batch and data regions use ChaCha20 for confidentiality and
-// SipHash-2-4 for authentication; see PostboxJobCrypto.h.
+// The job batch body and data regions use ChaCha20 for confidentiality;
+// SipKey0 authenticates the request ciphertext and SipKey1 authenticates the
+// result ciphertext body (see PostboxJobCrypto.h).
 
 #include <stddef.h>
 #include <stdint.h>
@@ -302,7 +303,7 @@ struct PostboxKeys
 {
     uint8_t ChaChaKey[32];
     uint8_t SipKey0[16];
-    uint8_t SipKey1[16];   // reserved; current job tags use SipKey0 only
+    uint8_t SipKey1[16];   // result ciphertext body MAC key
 };
 
 static_assert(sizeof(PostboxKeys) == 64, "PostboxKeys must be exactly one KDF block");
@@ -328,8 +329,7 @@ inline void DerivePostboxKeys(PostboxKeys* out, uint8_t master[32])
         out->ChaChaKey[i] = block[i];
     for (uint32_t i = 0; i < 16; ++i)
         out->SipKey0[i] = block[32 + i];
-    // SipKey1 is retained for a future domain-separated tag; the current
-    // job batch MAC uses SipKey0 only.
+    // SipKey1 is the domain-separated result ciphertext body MAC key.
     for (uint32_t i = 0; i < 16; ++i)
         out->SipKey1[i] = block[48 + i];
 

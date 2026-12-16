@@ -86,19 +86,24 @@ inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
 // item, thread, or state page is created. TargetPid == 0 means the current
 // (loader) process.
 //
-// Version 2 seals the batch and every data region with ChaCha20 and
-// authenticates the ciphertext batch with SipHash-2-4. The loader derives the
-// key schedule from the master on its own stack and passes only the derived
-// keys in the config page; the driver consumes and wipes them (PostboxJobCrypto.h).
-// The staging buffer never carries plaintext target VAs, sizes, or data.
+// Version 3 seals the batch body and every data region with ChaCha20 and
+// authenticates the request ciphertext body with SipKey0 and the result
+// ciphertext body with SipKey1. ResultMac is a plaintext trailer excluded from
+// the sealed body and from the result MAC. The loader derives the key schedule
+// from the master on its own stack and passes only the derived keys in the
+// config page; the driver consumes and wipes them (PostboxJobCrypto.h). The
+// staging buffer never carries plaintext target VAs, sizes, or data.
 // ---------------------------------------------------------------------------
 
 // Non-ASCII tags: the job config/batch must not add a plaintext "PBJ1"/"BJB1"
 // signature to the image or the section.
+// PostboxJobBatch is version 3: the sealed body is PostboxJobBatchBodySize
+// bytes ending at ResultMac; ResultMac is a plaintext trailer in a result and
+// must be zero in a request.
 constexpr uint32_t PostboxJobConfigMagic = 0x8F3A27C1;
-constexpr uint32_t PostboxJobConfigVersion = 4;
+constexpr uint32_t PostboxJobConfigVersion = 5;
 constexpr uint32_t PostboxJobBatchMagic = 0x9B4D62E5;
-constexpr uint32_t PostboxJobBatchVersion = 2;
+constexpr uint32_t PostboxJobBatchVersion = 3;
 constexpr uint64_t PostboxJobDoneMagic = 0xA7C3E91D5B28F064ull;
 
 // Runtime-decoded protocol tags so binaries omit the plaintext immediates;
@@ -165,9 +170,13 @@ struct PostboxJobBatch
     uint64_t Nonce;                 // must match the config
     uint64_t Reserved;              // input 0; PostboxJobDoneMagic in a result
     PostboxJobRecord Jobs[PostboxJobMax];
+    uint64_t ResultMac;             // input 0; SipKey1 MAC over sealed result body
 };
-static_assert(sizeof(PostboxJobBatch) == 0x530, "job batch ABI changed");
+constexpr uint32_t PostboxJobBatchBodySize = 0x530;
+static_assert(sizeof(PostboxJobBatch) == 0x538, "job batch ABI changed");
 static_assert(offsetof(PostboxJobBatch, Jobs) == 0x30, "job batch Jobs offset changed");
+static_assert(offsetof(PostboxJobBatch, ResultMac) == PostboxJobBatchBodySize,
+              "job batch ResultMac offset changed");
 
 struct PostboxJobConfig
 {
@@ -182,7 +191,7 @@ struct PostboxJobConfig
     uint64_t Nonce;                 // binds this config to the batch
     uint8_t ChaChaKey[32];          // derived ChaCha20 key; driver consumes and wipes
     uint8_t SipKey0[16];            // derived SipHash-2-4 key
-    uint8_t SipKey1[16];            // derived second SipHash key (reserved)
+    uint8_t SipKey1[16];            // derived result ciphertext MAC key
     PostboxImageLayout Layout;      // loader-built image section map
     uint64_t Mac;                   // SipHash-2-4 over the sealed PostboxJobBatch
 };
@@ -217,7 +226,8 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
     if (cfg.Reserved != 0) return fail();
 
     if (!PostboxKeyNonZero(cfg.ChaChaKey, sizeof(cfg.ChaChaKey)) ||
-        !PostboxKeyNonZero(cfg.SipKey0, sizeof(cfg.SipKey0)))
+        !PostboxKeyNonZero(cfg.SipKey0, sizeof(cfg.SipKey0)) ||
+        !PostboxKeyNonZero(cfg.SipKey1, sizeof(cfg.SipKey1)))
         return fail();
 
     if (!cfg.SectionVa || !cfg.SectionSize || (cfg.SectionVa & 7)) return fail();
@@ -250,6 +260,7 @@ inline bool PostboxJobBatchValid(const PostboxJobBatch& batch,
     if (batch.Magic != RuntimeJobBatchMagic() || batch.Version != PostboxJobBatchVersion)
         return fail();
     if (batch.Flags != 0 || batch.Reserved != 0 ||
+        batch.ResultMac != 0 ||
         batch.Count != cfg.Count || batch.Count == 0 ||
         batch.Count > PostboxJobMax)
         return fail();

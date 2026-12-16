@@ -8,11 +8,13 @@
 // buffer, and returns. There is no timer, DPC, work item, thread, or state page.
 // The loader releases the system image view after the entry returns.
 //
-// Version 2 transport: the batch and each data region are ChaCha20-sealed, and
-// the batch ciphertext is authenticated with SipHash-2-4. The config page holds
-// only the loader-derived key schedule (never the master): it is copied to the
-// stack and the page copy is wiped immediately, and the stack copy is wiped on
-// every return path (PostboxJobCrypto.h).
+// Version 3 transport: the batch body and each data region are ChaCha20-sealed.
+// The request ciphertext body is authenticated with SipKey0; the result
+// ciphertext body is authenticated with SipKey1 and the resulting MAC is stored
+// in the plaintext ResultMac trailer. The config page holds only the
+// loader-derived key schedule (never the master): it is copied to the stack and
+// the page copy is wiped immediately, and the stack copy is wiped on every
+// return path (PostboxJobCrypto.h).
 //
 // TargetPid == 0 means the current (loader) process. Cross-process batches
 // resolve the target through the loader-supplied PsLookupProcessByProcessId
@@ -301,15 +303,18 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         PostboxWipe(&Total, sizeof(Total));
     }
 
-    // The completion marker and result records are sealed as one batch. The
-    // controller opens it with the result-domain nonce and verifies DoneMagic.
+    // The completion marker and result records are sealed as one body. The
+    // ResultMac trailer is excluded from the sealed body, computed over the
+    // sealed body with SipKey1, and stored in plaintext for the loader.
     Batch.Reserved = RuntimeJobDoneMagic();
+    Batch.ResultMac = 0;
     if (!pb::JobCryptBatch(&Batch, Keys, Cfg.Nonce, true))
     {
         AllOk = false;
     }
     else
     {
+        Batch.ResultMac = pb::JobResultMac(Keys, Batch);
         size_t ResultDone = 0;
         const int32_t ResultStatus = PostboxJobCopy(
             CopyFn, Current, (uint64_t) (uintptr_t) &Batch, Current,

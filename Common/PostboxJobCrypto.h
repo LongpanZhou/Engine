@@ -2,10 +2,11 @@
 
 // PostboxJobCrypto.h - sealed batch/data helpers for the job-only profile.
 //
-// The job section is the batch transport: header, PostboxJobBatch, and the
-// per-job data regions. It seals the batch and data with ChaCha20 and
-// authenticates the ciphertext so a memory scanner sees no plaintext target
-// VAs, job sizes, or read/write data.
+// The job section is the batch transport: header, PostboxJobBatch body, the
+// plaintext result MAC trailer, and the per-job data regions. It seals the
+// batch body and data with ChaCha20; the request ciphertext body is
+// authenticated with SipKey0 and the result ciphertext body with SipKey1 so a
+// memory scanner sees no plaintext target VAs, job sizes, or read/write data.
 //
 // Key schedule: the loader derives the schedule with pb::DerivePostboxKeys on
 // its own stack, wipes the master there, and puts only the derived schedule in
@@ -54,13 +55,24 @@ inline uint32_t JobDataDomain(uint32_t index, uint32_t op)
     return JobDataDomainBase() ^ ((index & 0x1Fu) << 8) ^ (op & 0xFFu);
 }
 
-// MAC over the ciphertext batch. Callers encrypt first, then MAC the sealed
-// bytes; a verifier checks the tag before decrypting or trusting any field.
+// MAC over the sealed request ciphertext. Callers encrypt first, then MAC the
+// sealed bytes; a verifier checks the tag before decrypting or trusting any
+// field. ResultMac is the zero trailer in a request.
 inline uint64_t JobBatchMac(const PostboxKeys& keys, const PostboxJobBatch& ciphertext)
 {
     return SipHash24(keys.SipKey0, &ciphertext, sizeof(ciphertext));
 }
 
+// MAC over the sealed result body, excluding the plaintext ResultMac trailer.
+// The driver stores this value in ResultMac after sealing; the loader checks it
+// before decrypting or trusting the body.
+inline uint64_t JobResultMac(const PostboxKeys& keys, const PostboxJobBatch& ciphertext)
+{
+    return SipHash24(keys.SipKey1, &ciphertext, PostboxJobBatchBodySize);
+}
+
+// Seals or opens the batch body with ChaCha20. ResultMac is a plaintext trailer
+// outside the encrypted body and is not modified by this call.
 inline bool JobCryptBatch(PostboxJobBatch* batch, const PostboxKeys& keys,
                           uint64_t nonce64, bool result)
 {
@@ -69,7 +81,8 @@ inline bool JobCryptBatch(PostboxJobBatch* batch, const PostboxKeys& keys,
     uint8_t nonce[12];
     MakeJobNonce(nonce, result ? JobBatchResultDomain() : JobBatchRequestDomain(),
                  nonce64);
-    const bool ok = ChaCha20Xor(reinterpret_cast<uint8_t*>(batch), sizeof(*batch),
+    const bool ok = ChaCha20Xor(reinterpret_cast<uint8_t*>(batch),
+                                PostboxJobBatchBodySize,
                                 keys.ChaChaKey, nonce, 0);
     SecureZero(nonce, sizeof(nonce));
     return ok;

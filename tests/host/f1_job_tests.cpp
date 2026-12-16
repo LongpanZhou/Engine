@@ -82,8 +82,10 @@ static void TestAbi()
     CHECK(offsetof(PostboxJobRecord, Address) == 0x10);
     CHECK(offsetof(PostboxJobRecord, DataOffset) == 0x18);
 
-    CHECK(sizeof(PostboxJobBatch) == 0x530);
+    CHECK(sizeof(PostboxJobBatch) == 0x538);
     CHECK(offsetof(PostboxJobBatch, Jobs) == 0x30);
+    CHECK(offsetof(PostboxJobBatch, ResultMac) == 0x530);
+    CHECK(PostboxJobBatchBodySize == 0x530);
     CHECK(sizeof(PostboxJobBatch::Jobs) / sizeof(PostboxJobRecord) == PostboxJobMax);
 
     CHECK(sizeof(PostboxJobConfig) == 0x140);
@@ -97,9 +99,9 @@ static void TestAbi()
     CHECK(offsetof(PostboxJobConfig, Mac) == 0x138);
 
     CHECK(PostboxJobConfigMagic == 0x8F3A27C1);
-    CHECK(PostboxJobConfigVersion == 4);
+    CHECK(PostboxJobConfigVersion == 5);
     CHECK(PostboxJobBatchMagic == 0x9B4D62E5);
-    CHECK(PostboxJobBatchVersion == 2);
+    CHECK(PostboxJobBatchVersion == 3);
     CHECK(PostboxJobDoneMagic == 0xA7C3E91D5B28F064ull);
     CHECK(PostboxJobMax == 32);
     CHECK(PostboxJobMaxBytes == 0x10000);
@@ -130,6 +132,7 @@ static void TestConfigValid()
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.Reserved = 1; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { memset(c.ChaChaKey, 0, sizeof(c.ChaChaKey)); }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { memset(c.SipKey0, 0, sizeof(c.SipKey0)); }));
+    CHECK(IsInvalid([](PostboxJobConfig& c) { memset(c.SipKey1, 0, sizeof(c.SipKey1)); }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.SectionVa = 0; }));
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.SectionVa = 0x1004; }));   // unaligned
     CHECK(IsInvalid([](PostboxJobConfig& c) { c.SectionSize = 0; }));
@@ -208,6 +211,7 @@ static void TestBatchValid()
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Flags = 1; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Reserved = 1; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Reserved = PostboxJobDoneMagic; }));
+    CHECK(IsInvalid([](PostboxJobBatch& b) { b.ResultMac = 1; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Jobs[0].Reserved = 1; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Count = 0; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Count = PostboxJobMax + 1; }));
@@ -293,6 +297,30 @@ static void TestBatchMac()
     memcpy(other, key, sizeof(other));
     other[0] ^= 1;
     CHECK(pb::SipHash24(other, &batch, sizeof(batch)) != mac1);
+
+    // Result MAC uses SipKey1 over the sealed body and ignores ResultMac.
+    pb::PostboxKeys keys{};
+    memcpy(keys.SipKey0, key, sizeof(keys.SipKey0));
+    memcpy(keys.SipKey1, key, sizeof(keys.SipKey1));
+    keys.SipKey0[0] ^= 1;
+    keys.SipKey1[0] ^= 1;
+
+    const uint64_t resultMac = pb::JobResultMac(keys, batch);
+    CHECK(resultMac == pb::JobResultMac(keys, batch));
+    batch.ResultMac = 0xDEADBEEFCAFEBABEull;
+    CHECK(pb::JobResultMac(keys, batch) == resultMac);
+    batch.ResultMac = 0;
+    batch.Jobs[1].Size ^= 1;
+    CHECK(pb::JobResultMac(keys, batch) != resultMac);
+    batch.Jobs[1].Size ^= 1;
+    CHECK(pb::JobResultMac(keys, batch) == resultMac);
+
+    pb::PostboxKeys otherKeys = keys;
+    otherKeys.SipKey1[0] ^= 1;
+    CHECK(pb::JobResultMac(otherKeys, batch) != resultMac);
+    otherKeys = keys;
+    otherKeys.SipKey0[0] ^= 1;
+    CHECK(pb::JobResultMac(otherKeys, batch) == resultMac);
 }
 
 static void TestJobCrypto()
@@ -316,6 +344,7 @@ static void TestJobCrypto()
     PostboxJobBatch sealed = batch;
     CHECK(pb::JobCryptBatch(&sealed, keys, nonce, false));
     CHECK(memcmp(&sealed, &batch, sizeof(batch)) != 0);
+    CHECK(sealed.ResultMac == 0);          // trailer excluded from sealed body
 
     const uint64_t mac = pb::JobBatchMac(keys, sealed);
     CHECK(mac == pb::JobBatchMac(keys, sealed));
@@ -329,11 +358,25 @@ static void TestJobCrypto()
     PostboxJobBatch result = original;
     CHECK(pb::JobCryptBatch(&result, keys, nonce, true));
     CHECK(memcmp(&result, &sealed, sizeof(batch)) != 0);
+    CHECK(result.ResultMac == 0);
+    const uint64_t resultMac = pb::JobResultMac(keys, result);
+    result.ResultMac = resultMac;
     PostboxJobBatch resultOpen = result;
+    const uint64_t receivedMac = resultOpen.ResultMac;
+    resultOpen.ResultMac = 0;
+    CHECK(pb::JobResultMac(keys, resultOpen) == receivedMac);
     CHECK(pb::JobCryptBatch(&resultOpen, keys, nonce, true));
     CHECK(memcmp(&resultOpen, &original, sizeof(batch)) == 0);
 
-    // A one-bit ciphertext change changes the tag.
+    // Tampering with either the sealed result body or the plaintext MAC fails.
+    PostboxJobBatch badResult = result;
+    badResult.Jobs[1].Status ^= 1;
+    CHECK(pb::JobResultMac(keys, badResult) != receivedMac);
+    badResult = result;
+    badResult.ResultMac ^= 1;
+    CHECK(badResult.ResultMac != receivedMac);
+
+    // A one-bit ciphertext change changes the request tag.
     sealed.Jobs[1].Size ^= 1;
     CHECK(pb::JobBatchMac(keys, sealed) != mac);
 
@@ -405,19 +448,40 @@ static void TestBatchSealFlow()
                            1, pb_job_write, 0));
     CHECK(memcmp(sealedData, data, sizeof(data)) == 0);
 
-    // Driver side: seal the result batch and mark it done.
+    // Driver side: seal the result batch body, compute the SipKey1 MAC over
+    // the sealed body, and store the plaintext MAC trailer.
     PostboxJobBatch result = opened;
     result.Jobs[1].Status = 0;
     result.Jobs[1].Done = result.Jobs[1].Size;
     result.Reserved = PostboxJobDoneMagic;
+    result.ResultMac = 0;
     CHECK(pb::JobCryptBatch(&result, keys, cfg.Nonce, true));
+    CHECK(result.ResultMac == 0);
+    result.ResultMac = pb::JobResultMac(keys, result);
+    CHECK(result.ResultMac != 0);
 
-    // Controller side: open and check.
+    // Controller side: verify ResultMac before decrypting or trusting fields.
     PostboxJobBatch resultOpen = result;
+    const uint64_t receivedMac = resultOpen.ResultMac;
+    resultOpen.ResultMac = 0;
+    CHECK(pb::JobResultMac(keys, resultOpen) == receivedMac);
     CHECK(pb::JobCryptBatch(&resultOpen, keys, cfg.Nonce, true));
     CHECK(resultOpen.Reserved == PostboxJobDoneMagic);
     CHECK(resultOpen.Count == cfg.Count);
     CHECK(resultOpen.Jobs[1].Done == resultOpen.Jobs[1].Size);
+
+    // Tampering with the trailer or the sealed result body is rejected.
+    PostboxJobBatch badMac = result;
+    badMac.ResultMac ^= 1;
+    const uint64_t badReceived = badMac.ResultMac;
+    badMac.ResultMac = 0;
+    CHECK(pb::JobResultMac(keys, badMac) != badReceived);
+
+    PostboxJobBatch badBody = result;
+    badBody.Jobs[1].Done ^= 1;
+    const uint64_t bodyReceived = badBody.ResultMac;
+    badBody.ResultMac = 0;
+    CHECK(pb::JobResultMac(keys, badBody) != bodyReceived);
 }
 
 int main()
