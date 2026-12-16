@@ -99,9 +99,9 @@ static void TestAbi()
     CHECK(offsetof(PostboxJobConfig, Mac) == 0x138);
 
     CHECK(PostboxJobConfigMagic == 0x8F3A27C1);
-    CHECK(PostboxJobConfigVersion == 5);
+    CHECK(PostboxJobConfigVersion == 6);
     CHECK(PostboxJobBatchMagic == 0x9B4D62E5);
-    CHECK(PostboxJobBatchVersion == 3);
+    CHECK(PostboxJobBatchVersion == 4);
     CHECK(PostboxJobDoneMagic == 0xA7C3E91D5B28F064ull);
     CHECK(PostboxJobMax == 32);
     CHECK(PostboxJobMaxBytes == 0x10000);
@@ -212,7 +212,8 @@ static void TestBatchValid()
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Reserved = 1; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Reserved = PostboxJobDoneMagic; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.ResultMac = 1; }));
-    CHECK(IsInvalid([](PostboxJobBatch& b) { b.Jobs[0].Reserved = 1; }));
+    CHECK(IsInvalid([](PostboxJobBatch& b) { b.Jobs[0].Reserved = 1; }));  // ping
+    CHECK(IsInvalid([](PostboxJobBatch& b) { b.Jobs[1].Reserved = 1; }));  // read request
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Count = 0; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Count = PostboxJobMax + 1; }));
     CHECK(IsInvalid([](PostboxJobBatch& b) { b.Count = 1; }));       // config says 2
@@ -265,8 +266,10 @@ static void TestBatchValid()
         b.Jobs[1].Size = 0x100;
     }));
     CHECK(IsValid([](PostboxJobBatch& b) {
-        // A write job is valid with the same range rules.
+        // A write job is valid with the same range rules and carries a
+        // nonzero SipKey0 data MAC in Reserved.
         b.Jobs[1].Op = pb_job_write;
+        b.Jobs[1].Reserved = 0x1122334455667788ull;
     }));
     {
         PostboxJobConfig ok = MakeValidConfig();
@@ -321,6 +324,75 @@ static void TestBatchMac()
     otherKeys = keys;
     otherKeys.SipKey0[0] ^= 1;
     CHECK(pb::JobResultMac(otherKeys, batch) == resultMac);
+}
+
+static void TestDataMac()
+{
+    pb::PostboxKeys keys{};
+    for (uint32_t i = 0; i < sizeof(keys.SipKey0); ++i)
+    {
+        keys.SipKey0[i] = static_cast<uint8_t>(0x10 + i);
+        keys.SipKey1[i] = static_cast<uint8_t>(0x60 + i);
+    }
+    const uint64_t nonce = 0x0123456789ABCDEFull;
+    uint8_t data[0x100];
+    for (uint32_t i = 0; i < sizeof(data); ++i)
+        data[i] = static_cast<uint8_t>(i * 0x3D + 7);
+
+    auto Compute = [&](const uint8_t key[16], uint64_t n, uint32_t index,
+                       uint32_t op, uint32_t size, const void* bytes,
+                       size_t len) {
+        pb::SipHashState state{};
+        CHECK(pb::JobDataMacInit(&state, key, n, index, op, size));
+        pb::JobDataMacUpdate(&state, bytes, len);
+        const uint64_t mac = pb::JobDataMacFinish(&state);
+        CHECK(AllBytesZero(&state, sizeof(state)));
+        return mac;
+    };
+
+    const uint64_t base = Compute(keys.SipKey0, nonce, 3, pb_job_write,
+                                  sizeof(data), data, sizeof(data));
+    CHECK(base == Compute(keys.SipKey0, nonce, 3, pb_job_write,
+                          sizeof(data), data, sizeof(data)));
+
+    // Streaming equals a one-shot buffer hash across arbitrary chunk splits.
+    pb::SipHashState chunked{};
+    CHECK(pb::JobDataMacInit(&chunked, keys.SipKey0, nonce, 3, pb_job_write,
+                             sizeof(data)));
+    pb::JobDataMacUpdate(&chunked, data, 0x33);
+    pb::JobDataMacUpdate(&chunked, data + 0x33, 0x40);
+    pb::JobDataMacUpdate(&chunked, data + 0x73, sizeof(data) - 0x73);
+    CHECK(pb::JobDataMacFinish(&chunked) == base);
+    CHECK(AllBytesZero(&chunked, sizeof(chunked)));
+
+    // Key, nonce, index, op, size, and data bytes are all bound.
+    CHECK(base != Compute(keys.SipKey1, nonce, 3, pb_job_write,
+                          sizeof(data), data, sizeof(data)));
+    CHECK(base != Compute(keys.SipKey0, nonce + 1, 3, pb_job_write,
+                          sizeof(data), data, sizeof(data)));
+    CHECK(base != Compute(keys.SipKey0, nonce, 4, pb_job_write,
+                          sizeof(data), data, sizeof(data)));
+    CHECK(base != Compute(keys.SipKey0, nonce, 3, pb_job_read,
+                          sizeof(data), data, sizeof(data)));
+    CHECK(base != Compute(keys.SipKey0, nonce, 3, pb_job_write,
+                          sizeof(data) - 1, data, sizeof(data)));
+    uint8_t bad[sizeof(data)];
+    memcpy(bad, data, sizeof(bad));
+    bad[0] ^= 1;
+    CHECK(base != Compute(keys.SipKey0, nonce, 3, pb_job_write,
+                          sizeof(data), bad, sizeof(bad)));
+
+    // Abort wipes state, and invalid init arguments fail closed.
+    pb::SipHashState aborted{};
+    CHECK(pb::JobDataMacInit(&aborted, keys.SipKey0, nonce, 0,
+                             pb_job_write, sizeof(data)));
+    pb::JobDataMacUpdate(&aborted, data, 16);
+    pb::JobDataMacAbort(&aborted);
+    CHECK(AllBytesZero(&aborted, sizeof(aborted)));
+    CHECK(!pb::JobDataMacInit(nullptr, keys.SipKey0, nonce, 0,
+                              pb_job_write, sizeof(data)));
+    CHECK(!pb::JobDataMacInit(&aborted, nullptr, nonce, 0,
+                              pb_job_write, sizeof(data)));
 }
 
 static void TestJobCrypto()
@@ -437,7 +509,7 @@ static void TestBatchSealFlow()
     CHECK(err == 0);
 
     // Sealed write data: controller seals, driver opens, bytes round-trip.
-    uint8_t data[0x200];
+    uint8_t data[0x100];
     for (uint32_t i = 0; i < sizeof(data); ++i)
         data[i] = static_cast<uint8_t>(i ^ 0x5A);
     uint8_t sealedData[sizeof(data)];
@@ -448,11 +520,44 @@ static void TestBatchSealFlow()
                            1, pb_job_write, 0));
     CHECK(memcmp(sealedData, data, sizeof(data)) == 0);
 
+    // Per-job data MACs over chunked sealed regions with metadata binding.
+    auto DataMac = [&](const uint8_t key[16], uint32_t index, uint32_t op,
+                       const uint8_t* bytes, size_t len) {
+        pb::SipHashState state{};
+        CHECK(pb::JobDataMacInit(&state, key, cfg.Nonce, index, op,
+                                 static_cast<uint32_t>(len)));
+        for (size_t off = 0; off < len; off += 0x40)
+        {
+            const size_t n = (len - off < 0x40) ? (len - off) : 0x40;
+            pb::JobDataMacUpdate(&state, bytes + off, n);
+        }
+        return pb::JobDataMacFinish(&state);
+    };
+    const uint64_t writeDataMac = DataMac(keys.SipKey0, 1, pb_job_write,
+                                           sealedData, sizeof(sealedData));
+    uint8_t tamperedSealed[sizeof(sealedData)];
+    memcpy(tamperedSealed, sealedData, sizeof(tamperedSealed));
+    tamperedSealed[0] ^= 1;
+    CHECK(DataMac(keys.SipKey0, 1, pb_job_write, tamperedSealed,
+                  sizeof(tamperedSealed)) != writeDataMac);
+    CHECK(DataMac(keys.SipKey1, 1, pb_job_write, sealedData,
+                  sizeof(sealedData)) != writeDataMac);
+
+    uint8_t readData[sizeof(data)];
+    memcpy(readData, data, sizeof(readData));
+    CHECK(pb::JobCryptData(readData, sizeof(readData), keys, cfg.Nonce,
+                           1, pb_job_read, 0));
+    const uint64_t readDataMac = DataMac(keys.SipKey1, 1, pb_job_read,
+                                         readData, sizeof(readData));
+    CHECK(readDataMac != writeDataMac);
+
     // Driver side: seal the result batch body, compute the SipKey1 MAC over
-    // the sealed body, and store the plaintext MAC trailer.
+    // the sealed body, and store the plaintext MAC trailer. The read job
+    // carries the SipKey1 data MAC computed over its sealed result region.
     PostboxJobBatch result = opened;
     result.Jobs[1].Status = 0;
     result.Jobs[1].Done = result.Jobs[1].Size;
+    result.Jobs[1].Reserved = readDataMac;
     result.Reserved = PostboxJobDoneMagic;
     result.ResultMac = 0;
     CHECK(pb::JobCryptBatch(&result, keys, cfg.Nonce, true));
@@ -469,6 +574,7 @@ static void TestBatchSealFlow()
     CHECK(resultOpen.Reserved == PostboxJobDoneMagic);
     CHECK(resultOpen.Count == cfg.Count);
     CHECK(resultOpen.Jobs[1].Done == resultOpen.Jobs[1].Size);
+    CHECK(resultOpen.Jobs[1].Reserved == readDataMac);
 
     // Tampering with the trailer or the sealed result body is rejected.
     PostboxJobBatch badMac = result;
@@ -490,6 +596,7 @@ int main()
     TestConfigValid();
     TestBatchValid();
     TestBatchMac();
+    TestDataMac();
     TestJobCrypto();
     TestBatchSealFlow();
 

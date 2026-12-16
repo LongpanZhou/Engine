@@ -86,24 +86,26 @@ inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
 // item, thread, or state page is created. TargetPid == 0 means the current
 // (loader) process.
 //
-// Version 3 seals the batch body and every data region with ChaCha20 and
+// Version 4 seals the batch body and every data region with ChaCha20 and
 // authenticates the request ciphertext body with SipKey0 and the result
 // ciphertext body with SipKey1. ResultMac is a plaintext trailer excluded from
-// the sealed body and from the result MAC. The loader derives the key schedule
-// from the master on its own stack and passes only the derived keys in the
-// config page; the driver consumes and wipes them (PostboxJobCrypto.h). The
-// staging buffer never carries plaintext target VAs, sizes, or data.
+// the sealed body and from the result MAC. Each job's Reserved field carries
+// the sealed-region data MAC: write regions use SipKey0, result read regions
+// use SipKey1. The loader derives the key schedule from the master on its own
+// stack and passes only the derived keys in the config page; the driver
+// consumes and wipes them (PostboxJobCrypto.h). The staging buffer never
+// carries plaintext target VAs, sizes, or data.
 // ---------------------------------------------------------------------------
 
 // Non-ASCII tags: the job config/batch must not add a plaintext "PBJ1"/"BJB1"
 // signature to the image or the section.
-// PostboxJobBatch is version 3: the sealed body is PostboxJobBatchBodySize
+// PostboxJobBatch is version 4: the sealed body is PostboxJobBatchBodySize
 // bytes ending at ResultMac; ResultMac is a plaintext trailer in a result and
 // must be zero in a request.
 constexpr uint32_t PostboxJobConfigMagic = 0x8F3A27C1;
-constexpr uint32_t PostboxJobConfigVersion = 5;
+constexpr uint32_t PostboxJobConfigVersion = 6;
 constexpr uint32_t PostboxJobBatchMagic = 0x9B4D62E5;
-constexpr uint32_t PostboxJobBatchVersion = 3;
+constexpr uint32_t PostboxJobBatchVersion = 4;
 constexpr uint64_t PostboxJobDoneMagic = 0xA7C3E91D5B28F064ull;
 
 // Runtime-decoded protocol tags so binaries omit the plaintext immediates;
@@ -155,7 +157,8 @@ struct PostboxJobRecord
     uint32_t Done;          // out: bytes copied
     uint64_t Address;       // target VA
     uint64_t DataOffset;    // section offset for the data
-    uint64_t Reserved;
+    uint64_t Reserved;      // request: write SipKey0 data MAC, ping/read 0;
+                            // result: read SipKey1 data MAC, write request MAC, ping 0
 };
 static_assert(sizeof(PostboxJobRecord) == 0x28, "job record ABI changed");
 
@@ -272,16 +275,20 @@ inline bool PostboxJobBatchValid(const PostboxJobBatch& batch,
     for (uint32_t i = 0; i < batch.Count; ++i)
     {
         const PostboxJobRecord& job = batch.Jobs[i];
-        if (job.Reserved != 0) return fail();
         if (job.Op != pb_job_ping && job.Op != pb_job_read && job.Op != pb_job_write)
             return fail();
         if (job.Size > PostboxJobMaxBytes) return fail();
 
         if (job.Op == pb_job_ping)
         {
-            if (job.Size != 0 || job.Address != 0 || job.DataOffset != 0) return fail();
+            if (job.Reserved != 0 || job.Size != 0 || job.Address != 0 ||
+                job.DataOffset != 0)
+                return fail();
             continue;
         }
+        // Read requests carry no request data region; only write requests
+        // carry the SipKey0 data MAC in Reserved.
+        if (job.Op == pb_job_read && job.Reserved != 0) return fail();
 
         if (!job.Size || !job.Address || job.Address >= PostboxUserLimit) return fail();
         if (job.Size > PostboxUserLimit - job.Address) return fail();

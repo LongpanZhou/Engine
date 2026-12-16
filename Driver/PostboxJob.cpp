@@ -206,6 +206,44 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         return Fail(BatchError ? BatchError : 41);
     }
 
+    // Verify every write job's sealed request-region MAC before resolving the
+    // target or committing any write. The MAC binds nonce, index, op, size,
+    // and the sealed bytes with SipKey0.
+    for (uint32_t i = 0; i < Batch.Count; ++i)
+    {
+        const PostboxJobRecord& Job = Batch.Jobs[i];
+        if (Job.Op != pb_job_write) continue;
+
+        pb::SipHashState DataMac{};
+        if (!pb::JobDataMacInit(&DataMac, Keys.SipKey0, Cfg.Nonce,
+                                i, Job.Op, Job.Size))
+            return Fail(48);
+
+        bool CopyOk = true;
+        for (size_t Off = 0; Off < Job.Size; Off += PostboxJobChunkBytes)
+        {
+            const size_t Left = Job.Size - Off;
+            const size_t N = Left < PostboxJobChunkBytes
+                ? Left : PostboxJobChunkBytes;
+            size_t Done = 0;
+            const int32_t Status = PostboxJobCopy(
+                CopyFn, Current, Cfg.SectionVa + Job.DataOffset + Off,
+                Current, (uint64_t) (uintptr_t) Chunk, N, &Done);
+            if (Status < 0 || Done != N)
+            {
+                CopyOk = false;
+                break;
+            }
+            pb::JobDataMacUpdate(&DataMac, Chunk, N);
+        }
+        const uint64_t ComputedMac = pb::JobDataMacFinish(&DataMac);
+        if (!CopyOk || ComputedMac != Job.Reserved)
+        {
+            print(ERROR("PostboxJob: data MAC mismatch"));
+            return Fail(48);
+        }
+    }
+
     // Resolve the target once through PsLookupProcessByProcessId. TargetPid == 0
     // uses the current process without a reference; cross-process holds a
     // reference until the batch finishes.
@@ -243,6 +281,18 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         if (Job.Op == pb_job_ping)
             continue;
 
+        const bool IsRead = Job.Op == pb_job_read;
+        pb::SipHashState DataMac{};
+        if (IsRead &&
+            !pb::JobDataMacInit(&DataMac, Keys.SipKey1, Cfg.Nonce,
+                                i, Job.Op, Job.Size))
+        {
+            Job.Status = (uint32_t) (int32_t) 0xC0000001;
+            Job.Done = 0;
+            AllOk = false;
+            continue;
+        }
+
         uint64_t DataVa = Cfg.SectionVa + Job.DataOffset;
         size_t Total = 0;
         int32_t Status = 0;
@@ -268,6 +318,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
                     break;
                 }
 
+                pb::JobDataMacUpdate(&DataMac, Chunk, N);
                 Status = PostboxJobCopy(CopyFn, Current,
                                         (uint64_t) (uintptr_t) Chunk,
                                         Current, DataVa + Off, N, &Done);
@@ -299,6 +350,16 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         Job.Status = (uint32_t) Status;
         Job.Done = (uint32_t) Total;
         if (Status < 0 || Total != Job.Size) AllOk = false;
+        if (IsRead)
+        {
+            if (Status == 0 && Total == Job.Size)
+                Job.Reserved = pb::JobDataMacFinish(&DataMac);
+            else
+            {
+                pb::JobDataMacAbort(&DataMac);
+                Job.Reserved = 0;
+            }
+        }
         PostboxWipe(&DataVa, sizeof(DataVa));
         PostboxWipe(&Total, sizeof(Total));
     }

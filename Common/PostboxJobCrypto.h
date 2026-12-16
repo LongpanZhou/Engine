@@ -19,6 +19,12 @@
 //   job data       -> JobDataDomain(index, op)
 // Each data region uses the job's nonce and a block counter derived from the
 // byte offset, so chunked copies continue one keystream without reuse.
+//
+// Per-job data MACs are streaming SipHash-2-4 over
+//   nonce64 | index | op | size | sealed data region bytes.
+// Request write regions use SipKey0; result read regions use SipKey1. The
+// loader stores the write MAC in PostboxJobRecord.Reserved and the driver
+// stores the read MAC there in the result batch.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -69,6 +75,43 @@ inline uint64_t JobBatchMac(const PostboxKeys& keys, const PostboxJobBatch& ciph
 inline uint64_t JobResultMac(const PostboxKeys& keys, const PostboxJobBatch& ciphertext)
 {
     return SipHash24(keys.SipKey1, &ciphertext, PostboxJobBatchBodySize);
+}
+
+// Per-job data MAC metadata: nonce64 | index | op | size (little-endian).
+// Direction domain separation comes from the key: request write regions use
+// SipKey0 and result read regions use SipKey1.
+constexpr uint32_t kJobDataMacMetadataSize = 20;
+
+inline bool JobDataMacInit(SipHashState* state, const uint8_t key[16],
+                           uint64_t nonce64, uint32_t index, uint32_t op,
+                           uint32_t size)
+{
+    if (!state || !key) return false;
+    uint8_t metadata[kJobDataMacMetadataSize];
+    Store64LE(metadata, nonce64);
+    Store32LE(metadata + 8, index);
+    Store32LE(metadata + 12, op);
+    Store32LE(metadata + 16, size);
+    SipHashInit(state, key);
+    SipHashUpdate(state, metadata, sizeof(metadata));
+    SecureZero(metadata, sizeof(metadata));
+    return true;
+}
+
+inline void JobDataMacUpdate(SipHashState* state, const void* data, size_t size)
+{
+    if (!state || !data || !size) return;
+    SipHashUpdate(state, data, size);
+}
+
+inline uint64_t JobDataMacFinish(SipHashState* state)
+{
+    return state ? SipHashFinal(state) : 0;
+}
+
+inline void JobDataMacAbort(SipHashState* state)
+{
+    if (state) SecureZero(state, sizeof(*state));
 }
 
 // Seals or opens the batch body with ChaCha20. ResultMac is a plaintext trailer
