@@ -53,7 +53,7 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
 bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
 {
     PostboxJobFailure = 20;
-    if (!Layout || Layout->Magic != PostboxLayoutMagic ||
+    if (!Layout || Layout->Magic != RuntimeLayoutMagic() ||
         Layout->Version != PostboxLayoutVersion)
     {
         print(ERROR("PostboxJob: image layout missing or invalid"));

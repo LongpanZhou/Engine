@@ -48,7 +48,7 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     }
 
     const auto* JobConfig = reinterpret_cast<const PostboxJobConfig*>(RegistryPath);
-    if (JobConfig->Magic != PostboxJobConfigMagic)
+    if (JobConfig->Magic != RuntimeJobConfigMagic())
     {
         print(ERROR("DriverEntry: not a PostboxJobConfig"));
         return static_cast<win::ntstatus>(0xC0000001);

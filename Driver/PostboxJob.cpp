@@ -312,7 +312,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
     // The completion marker and result records are sealed as one batch. The
     // controller opens it with the result-domain nonce and verifies DoneMagic.
-    Batch.Reserved = PostboxJobDoneMagic;
+    Batch.Reserved = RuntimeJobDoneMagic();
     if (!pb::JobCryptBatch(&Batch, Keys, Cfg.Nonce, true))
     {
         AllOk = false;

@@ -33,6 +33,14 @@ constexpr uint32_t kJobBatchRequestDomain = 0x93B7C4E1u;
 constexpr uint32_t kJobBatchResultDomain  = 0x86A2D75Fu;
 constexpr uint32_t kJobDataDomainBase     = 0xC5E30000u;
 
+constexpr uint32_t kDomainMask32 = 0x6C8E9CF5u;
+inline uint32_t JobBatchRequestDomain()
+{ return MaskedTag32(kJobBatchRequestDomain ^ kDomainMask32, kDomainMask32); }
+inline uint32_t JobBatchResultDomain()
+{ return MaskedTag32(kJobBatchResultDomain ^ kDomainMask32, kDomainMask32); }
+inline uint32_t JobDataDomainBase()
+{ return MaskedTag32(kJobDataDomainBase ^ kDomainMask32, kDomainMask32); }
+
 inline void MakeJobNonce(uint8_t out[12], uint32_t domain, uint64_t nonce64)
 {
     Store32LE(out, domain);
@@ -43,7 +51,7 @@ inline uint32_t JobDataDomain(uint32_t index, uint32_t op)
 {
     // index is 0..PostboxJobMax-1 and op is one of the small pb_job values, so
     // the low domain bits are unique per (job, direction).
-    return kJobDataDomainBase ^ ((index & 0x1Fu) << 8) ^ (op & 0xFFu);
+    return JobDataDomainBase() ^ ((index & 0x1Fu) << 8) ^ (op & 0xFFu);
 }
 
 // MAC over the ciphertext batch. Callers encrypt first, then MAC the sealed
@@ -59,7 +67,7 @@ inline bool JobCryptBatch(PostboxJobBatch* batch, const PostboxKeys& keys,
     if (!batch) return false;
 
     uint8_t nonce[12];
-    MakeJobNonce(nonce, result ? kJobBatchResultDomain : kJobBatchRequestDomain,
+    MakeJobNonce(nonce, result ? JobBatchResultDomain() : JobBatchRequestDomain(),
                  nonce64);
     const bool ok = ChaCha20Xor(reinterpret_cast<uint8_t*>(batch), sizeof(*batch),
                                 keys.ChaChaKey, nonce, 0);

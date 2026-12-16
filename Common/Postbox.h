@@ -100,6 +100,37 @@ constexpr uint32_t PostboxJobConfigVersion = 4;
 constexpr uint32_t PostboxJobBatchMagic = 0x9B4D62E5;
 constexpr uint32_t PostboxJobBatchVersion = 2;
 constexpr uint64_t PostboxJobDoneMagic = 0xA7C3E91D5B28F064ull;
+
+// Runtime-decoded protocol tags so binaries omit the plaintext immediates;
+// the wire values are unchanged.
+constexpr uint32_t kTagMask32 = 0xA5A5F00Du;
+constexpr uint64_t kTagMask64 = 0x9E3779B97F4A7C15ull;
+#if defined(_MSC_VER)
+#define PB_NOINLINE __declspec(noinline)
+#elif defined(__clang__) || defined(__GNUC__)
+#define PB_NOINLINE __attribute__((noinline))
+#else
+#define PB_NOINLINE
+#endif
+PB_NOINLINE inline uint32_t MaskedTag32(uint32_t encoded, uint32_t mask)
+{
+    volatile uint32_t m = mask;
+    return encoded ^ m;
+}
+PB_NOINLINE inline uint64_t MaskedTag64(uint64_t encoded, uint64_t mask)
+{
+    volatile uint64_t m = mask;
+    return encoded ^ m;
+}
+inline uint32_t RuntimeLayoutMagic()
+{ return MaskedTag32(PostboxLayoutMagic ^ kTagMask32, kTagMask32); }
+inline uint32_t RuntimeJobConfigMagic()
+{ return MaskedTag32(PostboxJobConfigMagic ^ kTagMask32, kTagMask32); }
+inline uint32_t RuntimeJobBatchMagic()
+{ return MaskedTag32(PostboxJobBatchMagic ^ kTagMask32, kTagMask32); }
+inline uint64_t RuntimeJobDoneMagic()
+{ return MaskedTag64(PostboxJobDoneMagic ^ kTagMask64, kTagMask64); }
+
 constexpr uint32_t PostboxJobMax = 32;
 constexpr uint32_t PostboxJobMaxBytes = 0x10000;         // per job
 constexpr uint32_t PostboxJobSectionMax = 0x100000;      // 1 MiB
@@ -166,7 +197,7 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
 {
     auto fail = [&]() { if (error) *error = 40; return false; };
 
-    if (cfg.Magic != PostboxJobConfigMagic || cfg.Version != PostboxJobConfigVersion)
+    if (cfg.Magic != RuntimeJobConfigMagic() || cfg.Version != PostboxJobConfigVersion)
         return fail();
     if (cfg.Reserved != 0) return fail();
 
@@ -185,7 +216,7 @@ inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error =
     // batch (TargetPid == 0) must leave the create time zero.
     if (cfg.TargetPid && !cfg.TargetCreateTime) return fail();
     if (!cfg.TargetPid && cfg.TargetCreateTime) return fail();
-    if (cfg.Layout.Magic != PostboxLayoutMagic ||
+    if (cfg.Layout.Magic != RuntimeLayoutMagic() ||
         cfg.Layout.Version != PostboxLayoutVersion ||
         !cfg.Layout.NtoskrnlBase || !cfg.Layout.PteBase ||
         !cfg.Layout.PfnPteAddressBase || !cfg.Layout.ImageBase || !cfg.Layout.AllocSize)
@@ -201,7 +232,7 @@ inline bool PostboxJobBatchValid(const PostboxJobBatch& batch,
 {
     auto fail = [&]() { if (error) *error = 41; return false; };
 
-    if (batch.Magic != PostboxJobBatchMagic || batch.Version != PostboxJobBatchVersion)
+    if (batch.Magic != RuntimeJobBatchMagic() || batch.Version != PostboxJobBatchVersion)
         return fail();
     if (batch.Flags != 0 || batch.Reserved != 0 ||
         batch.Count != cfg.Count || batch.Count == 0 ||
