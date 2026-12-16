@@ -30,21 +30,22 @@ static void PostboxWipe(void* Data, size_t Size)
     while (Size--) *p++ = 0;
 }
 
-static uint64_t* SelfMapEntry(address Va)
+static uint64_t* SelfMapEntry(address Va, uint64_t PteBase)
 {
-    const uint64_t PteBase = (uint64_t) GetPteBase();
-    if (!PteBase) return nullptr;
+    if ((PteBase >> 47) != 0x1FFFF || (PteBase & 0xFFF) ||
+        (((PteBase >> 39) & 0x1FF) < 0x100))
+        return nullptr;
     constexpr uint64_t Mask = (1ull << 39) - 8;
     return (uint64_t*) (uintptr_t) (PteBase + (((uint64_t) Va >> 9) & Mask));
 }
 
-static bool GetPteForVa(address Va, uint64_t*& Entry)
+static bool GetPteForVa(address Va, uint64_t PteBase, uint64_t*& Entry)
 {
-    uint64_t* Pte = SelfMapEntry(Va);
+    uint64_t* Pte = SelfMapEntry(Va, PteBase);
     if (!Pte) return false;
-    uint64_t* Pde = SelfMapEntry(address((uint64_t) (uintptr_t) Pte));
-    uint64_t* Pdpte = SelfMapEntry(address((uint64_t) (uintptr_t) Pde));
-    uint64_t* Pml4e = SelfMapEntry(address((uint64_t) (uintptr_t) Pdpte));
+    uint64_t* Pde = SelfMapEntry(address((uint64_t) (uintptr_t) Pte), PteBase);
+    uint64_t* Pdpte = SelfMapEntry(address((uint64_t) (uintptr_t) Pde), PteBase);
+    uint64_t* Pml4e = SelfMapEntry(address((uint64_t) (uintptr_t) Pdpte), PteBase);
     if (!Pml4e || !Pdpte || !Pde || !Pte) return false;
 
     if (!(*Pml4e & 1) || !(*Pdpte & 1) || !(*Pde & 1)) return false;
@@ -91,8 +92,12 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
         return false;
     }
 
+#ifdef DEBUG
+    // Debug verifiers read the loader-supplied bases through the Mem.cpp
+    // bootstrap; the release layout walk takes L.PteBase directly.
     MemSetPreStartNtoskrnl(L.NtoskrnlBase);
     MemSetPreStartKernelBases(L.PteBase, L.PfnPteAddressBase);
+#endif
 
     const address ImageBase = address(RuntimeImageBase());
     if ((uint64_t) ImageBase != L.ImageBase || (L.ImageBase & 0xFFF) != 0)
@@ -138,7 +143,7 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
         const bool Execute = (Flags == PostboxPageRx);
 
         uint64_t* Verify = nullptr;
-        if (!GetPteForVa(address(Va), Verify) || !Verify)
+        if (!GetPteForVa(address(Va), L.PteBase, Verify) || !Verify)
         {
             print(ERROR("PostboxJob: PTE verify walk failed at %p"), (void*) (uintptr_t) Va);
             return false;

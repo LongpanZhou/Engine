@@ -63,6 +63,9 @@ target_link_options(Driver PRIVATE
         -Wl,--gc-sections
         -Wl,--icf=all
         -Wl,--strip-all
+        # Use DriverEntry directly as the PE entry point instead of CrossWDK's
+        # _start ctor-walk wrapper; placed after its -Wl,-e,_start option.
+        -Wl,-e,_Z11DriverEntryPN3win13DRIVER_OBJECTEPNS_14UNICODE_STRINGE
         "-Wl,-Map=${CMAKE_BINARY_DIR}/Driver.map"
         -flto
 )

@@ -203,10 +203,11 @@ inline bool IsAddressValid(address VirtualAddress, cr3 CR3)
 }
 
 // ---------------------------------------------------------------------------
-// Kernel image lookup and PTE translation. GetNtoskrnl returns the loader-supplied ntoskrnl base;
-// GetPteBase and GetPfnPteAddressBase return the loader-resolved PTE_BASE and PfnDatabase PteAddress
+// Kernel image lookup and PTE translation. GetNtoskrnl returns the debug-seeded ntoskrnl base;
+// GetPteBase and GetPfnPteAddressBase return the debug-seeded PTE_BASE and PfnDatabase PteAddress
 // column bases after re-validating their canonical form; GetVirtualAddress combines them into the
-// PA -> VA translator that MapPhysicalToVirtual (defined right below it) uses for its table lookups
+// PA -> VA translator that MapPhysicalToVirtual (defined right below it) uses for its table lookups.
+// The release job path passes the layout PTE base directly, so LTO drops these helpers and caches.
 // ---------------------------------------------------------------------------
 
 // Cached-result marker shared by GetNtoskrnl, GetPteBase and GetPfnPteAddressBase: 0 = not computed

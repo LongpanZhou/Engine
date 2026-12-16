@@ -25,10 +25,8 @@ using namespace intrin;
 #include "../Common/PostboxJobCrypto.h" // sealed job batch/data helpers
 #include "PostboxJob.cpp" // job-only batch: one map, one entry, N jobs, one teardown
 
-// The vendor's entry point walks this table to run global constructors. The driver
-// has none that need to run, so the table is empty.
-extern "C" void (*__CTOR_LIST__[2])() = {nullptr, nullptr};
-
+// The job-only driver has no dynamic initializers, so DriverEntry is linked
+// directly as the image entry point (no vendor ctor-walk _start wrapper).
 win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING* RegistryPath)
 {
     print(INFO("DriverEntry: start, DriverObject %p"), (void *) DriverObject);
