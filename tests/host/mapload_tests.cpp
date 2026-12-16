@@ -1486,6 +1486,13 @@ static void TestOrphanSweepHelpers()
 {
     using namespace mapload::orphan;
 
+    // The sweep is gated on a job run that adopted prior provider residue;
+    // clean runs and non-job runs skip it.
+    CHECK(ShouldSweepOrphans(true, true));
+    CHECK(!ShouldSweepOrphans(true, false));
+    CHECK(!ShouldSweepOrphans(false, true));
+    CHECK(!ShouldSweepOrphans(false, false));
+
     // Runtime SystemVaRegions validation: canonical 512GB-aligned base and
     // aligned nonzero size, capped at 16TB. The 512GB view region is valid.
     uint64_t base = 0, size = 0;

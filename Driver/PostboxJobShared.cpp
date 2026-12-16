@@ -16,7 +16,8 @@ extern "C" _IMAGE_DOS_HEADER __ImageBase;
 
 // Taking &__ImageBase as a C address materializes an absolute .refptr slot in
 // .rdata and a DIR64 relocation. A RIP-relative LEA yields the same runtime
-// image base with no absolute pointer in the image.
+// image base with no absolute pointer in the image. The job-only driver build
+// uses clang, so the GNU-style inline asm form is available.
 static uint64_t RuntimeImageBase()
 {
     uint64_t Base;
