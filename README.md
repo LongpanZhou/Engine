@@ -1,5 +1,5 @@
 ### Driver
-At some point in the future, once getting into more “Advanced" stuff this will not be maintained... </br>
+At some point in the future, once getting into more "Advanced" stuff this will not be maintained... </br>
 For MSVC implementation, you can checkout this [branch](https://github.com/local/KernelDriver/tree/MSVC). </br>
 
 ### User
