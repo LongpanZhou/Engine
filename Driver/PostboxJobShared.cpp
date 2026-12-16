@@ -4,9 +4,9 @@
 // no persistent channel, mailbox, timer, DPC, work item, NMI sanitizer, stack
 // spoof, or reaper. This file supplies only:
 //   - PostboxJobFailure / PostboxWipe
-//   - the image-protection verify pass (the loader pre-protects the image)
+//   - the image-protection verify pass (the image section sets the PTEs)
 // The job path imports no nt exports; PostboxJob.cpp reads the current process
-// and the target process directly.
+// and calls the loader-supplied kernel API table for target access and copies.
 
 #include "../Common/Postbox.h"
 
@@ -47,9 +47,11 @@ static bool GetPteForVa(address Va, uint64_t*& Entry)
     return true;
 }
 
-// The loader applied the final section map before the entry, so this pass only
-// verifies the split on the entry CPU. It has no resolver and performs no PTE
-// write or global TLB IPI of its own.
+// The image section supplies the final per-section protections before entry,
+// so this pass only verifies the split on the entry CPU. It has no resolver and
+// performs no PTE write or global TLB IPI of its own. Retained layout sections
+// are verified; discardable and padding pages outside the layout are left to
+// the image section.
 bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
 {
     PostboxJobFailure = 20;
@@ -111,6 +113,7 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
 
     for (uint64_t Va = L.ImageBase; Va < End; Va += 0x1000)
     {
+        bool Covered = false;
         uint32_t Flags = PostboxPageRNx;
         for (uint32_t i = 0; i < L.SectionCount; ++i)
         {
@@ -121,8 +124,12 @@ bool ProtectImageSectionsLayout(const PostboxImageLayout* Layout)
             if (PageEnd <= (SecStart & ~0xFFFull) ||
                 Va >= ((SecEnd + 0xFFF) & ~0xFFFull))
                 continue;
+            Covered = true;
             Flags = PostboxMergePageFlags(Flags, S.Flags);
         }
+        // Discardable and padding-only pages are outside the retained layout
+        // policy; the image section owns their backing state.
+        if (!Covered) continue;
 
         const bool Write = (Flags == PostboxPageRwNx);
         const bool Execute = (Flags == PostboxPageRx);

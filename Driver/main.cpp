@@ -54,8 +54,8 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         return static_cast<win::ntstatus>(0xC0000001);
     }
 
-    // The loader mapped the job image into global-PTE pages with final PTE
-    // permissions before entry; this pass verifies that split on the entry CPU.
+    // The loader mapped the job image as a SEC_IMAGE system view with per-section
+    // PTE permissions; this pass verifies that split on the entry CPU.
     // Failure is fail-closed; wipe the whole config (derived keys, target
     // binding, layout, MAC) now because the loader only frees the page after
     // the entry returns.
@@ -93,8 +93,8 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         print(ERROR("DriverEntry: VerifyFindFuncExports() failed"));
 #endif
 
-    // Step 5: do not erase the PE header. The loader publishes the image headerless.
-    print(INFO("DriverEntry: step 5 ErasePeHeader() skipped (mapper publishes headerless)"));
+    // Step 5: the system image view retains the PE header and .pdata metadata.
+    print(INFO("DriverEntry: step 5 ErasePeHeader() skipped (image view retains header)"));
 
     print(INFO("DriverEntry: step 6 PostboxRunJobs()"));
     if (!PostboxRunJobs(JobConfig))
@@ -108,25 +108,20 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     return win::ntstatus::success;
 }
 
-// U-19 replacement: a kernel APC can call this thunk in the loader's own thread.
-// The loader builds a KAPC in the config page, sets SystemArgument1 to the
-// PostboxJobConfig VA and SystemArgument2 to a status word, inserts it into its
-// current thread, and triggers APC delivery with one syscall. No kernel thread,
-// event, wait, or handle is created.
-// Kept alive for the KAPC entry but no longer exported: the build map supplies
-// its RVA to the loader, so the image carries no export directory or name.
-extern "C" __attribute__((used, retain)) void PostboxApcBootstrap(
-    void* Apc, void** NormalRoutine, void** NormalContext,
-    void** SystemArgument1, void** SystemArgument2)
+// KAPC normal routine installed by the loader through its RVA. The KAPC
+// kernel routine is a no-op ntoskrnl stub, so KiDeliverApc calls this routine
+// at PASSIVE_LEVEL in the loader's own thread. SystemArgument1 is the
+// PostboxJobConfig VA and SystemArgument2 is a status word; no kernel thread,
+// event, wait, or handle is created. The build map supplies this routine's RVA
+// to the loader, so the image carries no export directory or name.
+extern "C" __attribute__((used, retain)) void PostboxApcEntry(
+    void* NormalContext, void* SystemArgument1, void* SystemArgument2)
 {
-    (void) Apc;
-    if (NormalRoutine) *NormalRoutine = nullptr;
-    if (NormalContext) *NormalContext = nullptr;
-
-    auto* Config = (SystemArgument1 && *SystemArgument1)
-        ? reinterpret_cast<win::UNICODE_STRING*>(*SystemArgument1) : nullptr;
-    auto* Status = (SystemArgument2 && *SystemArgument2)
-        ? reinterpret_cast<uint32_t*>(*SystemArgument2) : nullptr;
+    (void) NormalContext;
+    auto* Config = SystemArgument1
+        ? reinterpret_cast<win::UNICODE_STRING*>(SystemArgument1) : nullptr;
+    auto* Status = SystemArgument2
+        ? reinterpret_cast<uint32_t*>(SystemArgument2) : nullptr;
 
     const win::ntstatus St = DriverEntry(nullptr, Config);
     if (Status) *Status = static_cast<uint32_t>(St);

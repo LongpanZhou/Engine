@@ -3,10 +3,10 @@
 // Included by main.cpp for the job-only driver. The single-process loader owns
 // a private staging buffer containing a sealed PostboxJobBatch and the sealed
 // job data. The driver runs inline in the entry thread, copies the ciphertext
-// batch to its stack, authenticates it, opens it, executes each job with the
-// in-house CR3 CopyVirtualMemory path, seals the results back into the buffer,
-// and returns. There is no timer, DPC, work item, thread, or state page. The
-// image is freed by the loader after the entry returns.
+// batch to its stack, authenticates it, opens it, executes each job through the
+// loader-supplied MmCopyVirtualMemory thunk, seals the results back into the
+// buffer, and returns. There is no timer, DPC, work item, thread, or state page.
+// The loader releases the system image view after the entry returns.
 //
 // Version 2 transport: the batch and each data region are ChaCha20-sealed, and
 // the batch ciphertext is authenticated with SipHash-2-4. The config page holds
@@ -15,10 +15,10 @@
 // every return path (PostboxJobCrypto.h).
 //
 // TargetPid == 0 means the current (loader) process. Cross-process batches
-// resolve the target by walking ActiveProcessLinks from the current process;
-// the job layer takes no object-manager reference (documented limitation). The
-// create time is read directly from _EPROCESS->CreateTime. No nt exports are
-// imported or called by the job path.
+// resolve the target through the loader-supplied PsLookupProcessByProcessId
+// thunk and release it on every exit path with ObfDereferenceObject. The create
+// time is read directly from _EPROCESS->CreateTime. The job path imports no nt
+// exports; all kernel calls go through the loader-supplied API table.
 
 // Each data transfer goes through a kernel stack chunk, so a 64 KiB job never
 // needs a pool allocation. The chunk size is a multiple of the ChaCha20 block
@@ -69,32 +69,6 @@ static void* PostboxJobCurrentProcess()
 
     void* Process = *(void* const*) ((uintptr_t) Thread + 0x98 + 0x20);
     return IsObjectKernelPointer((uint64_t) (uintptr_t) Process) ? Process : nullptr;
-}
-
-// Process lookup equivalent: walk ActiveProcessLinks from the
-// current process. The job layer deliberately takes no object reference; the
-// caller's create-time check rejects a recycled PID, and the target must stay
-// alive for the batch. The walk is bounded and only follows kernel pointers.
-static void* PostboxJobLookupProcess(uint64_t Pid)
-{
-    void* Current = PostboxJobCurrentProcess();
-    if (!Current) return nullptr;
-
-    const _EPROCESS* Start = (const _EPROCESS*) Current;
-    const _EPROCESS* P = Start;
-    for (uint32_t Steps = 0; Steps < 0x10000; ++Steps)
-    {
-        if ((uint64_t) (uintptr_t) P->UniqueProcessId == Pid)
-            return (void*) P;
-
-        const _LIST_ENTRY* Next = P->ActiveProcessLinks.Flink;
-        if (!Next || !IsObjectKernelPointer((uint64_t) (uintptr_t) Next))
-            return nullptr;
-        P = (const _EPROCESS*) (uintptr_t)
-            ((const uint8_t*) Next - offsetof(_EPROCESS, ActiveProcessLinks));
-        if (P == Start) break;
-    }
-    return nullptr;
 }
 
 // EPROCESS layout check for the job-only build. The fields below are the same

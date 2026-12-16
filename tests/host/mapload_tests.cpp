@@ -1330,6 +1330,14 @@ static void TestFillPostboxImageLayout()
     CHECK(pdataRNx);
     CHECK(rdataRNx);
 
+    auto discard = file;
+    IMAGE_FIRST_SECTION(NtHeaders(discard))[1].Characteristics |=
+        IMAGE_SCN_MEM_DISCARDABLE;
+    CHECK(mapload::FillPostboxImageLayout(discard, 0x1000, 0x2000, 0x3000, &L));
+    CHECK(L.SectionCount == 4);
+    for (uint32_t i = 1; i < L.SectionCount; ++i)
+        CHECK(L.Sections[i].Rva != 0x2000);
+
     auto bad = file;
     bad[0] = 0;                                 // not MZ
     CHECK(!mapload::FillPostboxImageLayout(bad, 0, 0, 0, &L));
