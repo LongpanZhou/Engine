@@ -25,36 +25,33 @@
 // size, so the byte offset stays block-aligned across chunks.
 constexpr uint32_t PostboxJobChunkBytes = 0x400;
 
-// Copy Size bytes between two CR3 address spaces. Source and destination may be
-// user VAs in different processes or kernel VAs in the current process; the
-// in-house path walks the page tables and maps each physical page, so it never
-// calls the Windows copy routine and never changes the current process.
-//
-// Resident-page policy: the walk requires present PTEs in both address spaces.
-// A paged-out target/source page is reported as 0xC0000101 (source) or
-// 0xC0000102 (destination); the job path does not fault pages in.
-static int32_t PostboxJobCopy(uint64_t SourceCr3, uint64_t SourceVa,
-                              uint64_t TargetCr3, uint64_t TargetVa,
+// Kernel API thunk table resolved and supplied by the loader in the config page.
+using PostboxFnLookupProcess = int32_t (*)(void* ProcessId, void** Process);
+using PostboxFnDerefObject = void (*)(void* Object);
+using PostboxFnCopyVirtualMemory = int32_t (*)(
+    void* SourceProcess, uint64_t SourceVa, void* TargetProcess,
+    uint64_t TargetVa, size_t Size, uint32_t PreviousMode, size_t* BytesCopied);
+
+// Copy Size bytes between two process address spaces through MmCopyVirtualMemory.
+// KernelMode avoids user probing so kernel stack chunks and user section/target
+// addresses share one path; callers validate user ranges before queueing.
+static int32_t PostboxJobCopy(PostboxFnCopyVirtualMemory CopyFn,
+                              void* SourceProcess, uint64_t SourceVa,
+                              void* TargetProcess, uint64_t TargetVa,
                               size_t Size, size_t* DoneOut)
 {
     if (DoneOut) *DoneOut = 0;
     if (!Size) return 0;
     if (Size > 0xFFFFFFFFull) return (int32_t) 0xC0000001;
-    if (!SourceCr3 || !TargetCr3) return (int32_t) 0xC0000100;
+    if (!CopyFn || !SourceProcess || !TargetProcess)
+        return (int32_t) 0xC0000100;
 
-    const cr3 SrcCr3{SourceCr3};
-    const cr3 DstCr3{TargetCr3};
-    if (!IsAddressValid(address(SourceVa), SrcCr3))
-        return (int32_t) 0xC0000101;
-    if (!IsAddressValid(address(TargetVa), DstCr3))
-        return (int32_t) 0xC0000102;
-
-    if (!CopyVirtualMemory(address(SourceVa), SrcCr3,
-                           address(TargetVa), DstCr3,
-                           (uint32_t) Size))
-        return (int32_t) 0xC0000005;
-
-    if (DoneOut) *DoneOut = Size;
+    size_t Done = 0;
+    const int32_t Status = CopyFn(SourceProcess, SourceVa, TargetProcess,
+                                  TargetVa, Size, 0 /* KernelMode */, &Done);
+    if (Status < 0) return Status;
+    if (Done != Size) return (int32_t) 0xC0000001;
+    if (DoneOut) *DoneOut = Done;
     return 0;
 }
 
@@ -119,25 +116,55 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     PostboxJobFailure = 40;
     if (!Config) return false;
 
-    // The config page is kernel memory owned by the loader. Copy it first, then
-    // wipe the whole page struct immediately: the loader only reads the status
-    // word at +0x900 and owns the KAPC at +0x800, so the derived key schedule,
-    // target binding, nonce, layout and MAC do not stay live for the batch.
-    // The stack copy is wiped on every return path below.
+    // The config page is kernel memory owned by the loader. Copy the config
+    // struct and the API thunk table from the page tail, then wipe both page
+    // regions immediately: the loader only reads the status word at +0x900 and
+    // owns the KAPC at +0x800. Stack copies are wiped on every return path.
     PostboxJobConfig Cfg = *Config;
+    PostboxJobApi Api{};
+    {
+        const uint8_t* Page = reinterpret_cast<const uint8_t*>(Config);
+        auto* PageApi = reinterpret_cast<PostboxJobApi*>(
+            const_cast<uint8_t*>(Page + PostboxJobApiOffset));
+        Api = *PageApi;
+        PostboxWipe(PageApi, sizeof(Api));
+    }
     PostboxWipe(const_cast<PostboxJobConfig*>(Config), sizeof(*Config));
 
     uint32_t ConfigError = 0;
     if (!PostboxJobConfigValid(Cfg, &ConfigError))
     {
         PostboxJobFailure = ConfigError ? ConfigError : 40;
+        PostboxWipe(&Api, sizeof(Api));
+        PostboxWipe(&Cfg, sizeof(Cfg));
+        return false;
+    }
+    if (Api.Version != PostboxJobApiVersion || Api.Reserved != 0 ||
+        !Api.FnLookupProcess || !Api.FnDerefObject || !Api.FnCopyVirtualMemory)
+    {
+        PostboxJobFailure = 50;
+        PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     }
 
+    void* TargetProcess = nullptr;
+    bool TargetReferenced = false;
+    auto ReleaseTarget = [&]()
+    {
+        if (TargetReferenced && TargetProcess && Api.FnDerefObject)
+        {
+            reinterpret_cast<PostboxFnDerefObject>(Api.FnDerefObject)(TargetProcess);
+        }
+        TargetProcess = nullptr;
+        TargetReferenced = false;
+    };
+
     auto FailEarly = [&](uint32_t Code) -> bool
     {
         PostboxJobFailure = Code;
+        ReleaseTarget();
+        PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
     };
@@ -148,18 +175,6 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
     if (!PostboxJobLayoutOk(Current))
         return FailEarly(49);
-
-    // The entry thread runs in the loader process, so its live CR3 is the
-    // section/stack address space. Cross-process jobs use the target
-    // KPROCESS->UserDirectoryTableBase instead (the user CR3 under KVA shadow).
-    uint64_t CurrentCr3 = (uint64_t) read_cr3();
-    if (!CurrentCr3)
-        return FailEarly(47);
-
-    // CopyVirtualMemory reads present PTEs directly and does not fault. The
-    // controller maps and writes the whole section before spawning this process,
-    // so every batch/data page is resident before the first CR3 copy. A job
-    // section with a paged-out page is treated as unmapped (0xC0000101/0x102).
 
     // The loader already derived the key schedule; copy it to the stack and
     // drop the config copy. No master key ever reaches the driver.
@@ -177,6 +192,8 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     auto Fail = [&](uint32_t Code) -> bool
     {
         PostboxJobFailure = Code;
+        ReleaseTarget();
+        PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Keys, sizeof(Keys));
         PostboxWipe(Chunk, sizeof(Chunk));
         PostboxWipe(&Batch, sizeof(Batch));
@@ -184,10 +201,12 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         return false;
     };
 
+    const auto CopyFn = reinterpret_cast<PostboxFnCopyVirtualMemory>(Api.FnCopyVirtualMemory);
+
     // Copy the sealed batch. Authenticate the ciphertext before opening it.
     size_t HeaderDone = 0;
     const int32_t HeaderStatus = PostboxJobCopy(
-        CurrentCr3, Cfg.SectionVa, CurrentCr3,
+        CopyFn, Current, Cfg.SectionVa, Current,
         (uint64_t) (uintptr_t) &Batch, sizeof(Batch), &HeaderDone);
     if (HeaderStatus < 0 || HeaderDone != sizeof(Batch))
     {
@@ -211,29 +230,26 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         return Fail(BatchError ? BatchError : 41);
     }
 
-    // Resolve the target once. TargetPid == 0 is the current process and takes
-    // no reference and no exit synchronization.
-    uint64_t TargetCr3 = CurrentCr3;
+    // Resolve the target once through PsLookupProcessByProcessId. TargetPid == 0
+    // uses the current process without a reference; cross-process holds a
+    // reference until the batch finishes.
+    TargetProcess = Current;
     const bool CrossProcess = Cfg.TargetPid != 0;
     if (CrossProcess)
     {
-        void* Process = PostboxJobLookupProcess(Cfg.TargetPid);
-        if (!Process)
+        void* Found = nullptr;
+        const int32_t LookupStatus = reinterpret_cast<PostboxFnLookupProcess>(
+            Api.FnLookupProcess)((void*) (uintptr_t) Cfg.TargetPid, &Found);
+        if (LookupStatus < 0 || !Found)
         {
             print(ERROR("PostboxJob: target process %llu not found"),
                   (unsigned long long) Cfg.TargetPid);
             return Fail(43);
         }
+        TargetProcess = Found;
+        TargetReferenced = true;
 
-        // User VAs live in the process's user directory when KVA shadow is
-        // active. Fall back to the kernel directory when the user one is zero.
-        TargetCr3 = ((const _KPROCESS*) Process)->UserDirectoryTableBase;
-        if (!TargetCr3)
-            TargetCr3 = ((const _KPROCESS*) Process)->DirectoryTableBase;
-        if (!TargetCr3)
-            return Fail(43);
-
-        if ((uint64_t) ((const _EPROCESS*) Process)->CreateTime.QuadPart !=
+        if ((uint64_t) ((const _EPROCESS*) TargetProcess)->CreateTime.QuadPart !=
             Cfg.TargetCreateTime)
         {
             print(ERROR("PostboxJob: target create time mismatch"));
@@ -264,8 +280,9 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
             if (Job.Op == pb_job_read)
             {
                 // target -> chunk, open, chunk -> section
-                Status = PostboxJobCopy(TargetCr3, Job.Address + Off,
-                                        CurrentCr3, (uint64_t) (uintptr_t) Chunk,
+                Status = PostboxJobCopy(CopyFn, TargetProcess,
+                                        Job.Address + Off,
+                                        Current, (uint64_t) (uintptr_t) Chunk,
                                         N, &Done);
                 if (Status < 0 || Done != N) break;
 
@@ -275,16 +292,16 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
                     break;
                 }
 
-                Status = PostboxJobCopy(CurrentCr3,
+                Status = PostboxJobCopy(CopyFn, Current,
                                         (uint64_t) (uintptr_t) Chunk,
-                                        CurrentCr3, DataVa + Off, N, &Done);
+                                        Current, DataVa + Off, N, &Done);
                 if (Status < 0 || Done != N) break;
             }
             else
             {
                 // section -> chunk, open, chunk -> target
-                Status = PostboxJobCopy(CurrentCr3, DataVa + Off,
-                                        CurrentCr3, (uint64_t) (uintptr_t) Chunk,
+                Status = PostboxJobCopy(CopyFn, Current, DataVa + Off,
+                                        Current, (uint64_t) (uintptr_t) Chunk,
                                         N, &Done);
                 if (Status < 0 || Done != N) break;
 
@@ -294,9 +311,9 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
                     break;
                 }
 
-                Status = PostboxJobCopy(CurrentCr3,
+                Status = PostboxJobCopy(CopyFn, Current,
                                         (uint64_t) (uintptr_t) Chunk,
-                                        TargetCr3, Job.Address + Off, N, &Done);
+                                        TargetProcess, Job.Address + Off, N, &Done);
                 if (Status < 0 || Done != N) break;
             }
 
@@ -321,7 +338,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     {
         size_t ResultDone = 0;
         const int32_t ResultStatus = PostboxJobCopy(
-            CurrentCr3, (uint64_t) (uintptr_t) &Batch, CurrentCr3,
+            CopyFn, Current, (uint64_t) (uintptr_t) &Batch, Current,
             Cfg.SectionVa, sizeof(Batch), &ResultDone);
         if (ResultStatus < 0 || ResultDone != sizeof(Batch))
         {
@@ -330,9 +347,9 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         }
     }
 
-    PostboxWipe(&TargetCr3, sizeof(TargetCr3));
-    PostboxWipe(&CurrentCr3, sizeof(CurrentCr3));
+    ReleaseTarget();
     PostboxWipe(&Current, sizeof(Current));
+    PostboxWipe(&Api, sizeof(Api));
     PostboxWipe(Chunk, sizeof(Chunk));
     PostboxWipe(&Keys, sizeof(Keys));
     PostboxWipe(&Batch, sizeof(Batch));
