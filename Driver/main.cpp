@@ -14,7 +14,7 @@ using namespace arch;
 using namespace intrin;
 
 #include "Crypt.cpp"   // compile-time string crypto: Encode, Decode, EncodeBytes
-#include "Scan.cpp"    // pattern parsing + PE image scanning: HexToByte, PatternToBytes, SignatureScan, SectionScan, FindFuncExports, FindFuncExportsBatch
+#include "Scan.cpp"    // pattern parsing + PE image scanning helpers
 
 #include "MemCache.h"  // transient cache contract used by Mem.cpp
 #include "Mem.cpp"     // kernel memory: CR3, page-table walk, Access*/CopyVirtualMemory, GetNtoskrnl, GetPteBase

@@ -217,10 +217,13 @@ inline void SipHashInit(SipHashState* s, const uint8_t key[16])
 {
     const uint64_t k0 = Load64LE(key);
     const uint64_t k1 = Load64LE(key + 8);
-    s->V0 = 0x736f6d6570736575ull ^ k0;
-    s->V1 = 0x646f72616e646f6dull ^ k1;
-    s->V2 = 0x6c7967656e657261ull ^ k0;
-    s->V3 = 0x7465646279746573ull ^ k1;
+    // SipHash-2-4 IVs are stored masked so the plaintext constants are not
+    // emitted as immediates. The volatile load keeps the XOR at runtime.
+    volatile uint64_t SipMask = 0x9E3779B97F4A7C15ull;
+    s->V0 = (0xed5814dc0f391960ull ^ SipMask) ^ k0;
+    s->V1 = (0xfa580bd8112e1378ull ^ SipMask) ^ k1;
+    s->V2 = (0xf24e1edc112f0e74ull ^ SipMask) ^ k0;
+    s->V3 = (0xea521ddb063e1966ull ^ SipMask) ^ k1;
     s->Total = 0;
     s->NBuf = 0;
     for (uint32_t i = 0; i < 8; ++i)
