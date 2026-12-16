@@ -64,8 +64,7 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     {
         PostboxWipe(const_cast<PostboxJobConfig*>(JobConfig), sizeof(*JobConfig));
         print(ERROR("DriverEntry: ProtectImageSectionsLayout failed, returning 0xC0000001"));
-        return static_cast<win::ntstatus>(
-            0xC0000000u | (PostboxJobFailure ? PostboxJobFailure : 20u));
+        return static_cast<win::ntstatus>(0xC0000001);
     }
     print(INFO("DriverEntry: step 0.1 ProtectImageSectionsLayout() ok"));
 
@@ -100,8 +99,7 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     if (!PostboxRunJobs(JobConfig))
     {
         print(ERROR("DriverEntry: PostboxRunJobs() failed, returning 0xC0000001"));
-        return static_cast<win::ntstatus>(
-            0xC0000000u | (PostboxJobFailure ? PostboxJobFailure : 46u));
+        return static_cast<win::ntstatus>(0xC0000001);
     }
     print(INFO("DriverEntry: step 6 PostboxRunJobs() ok"));
     print(INFO("DriverEntry: success"));

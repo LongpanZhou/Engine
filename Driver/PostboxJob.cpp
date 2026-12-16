@@ -8,13 +8,14 @@
 // buffer, and returns. There is no timer, DPC, work item, thread, or state page.
 // The loader releases the system image view after the entry returns.
 //
-// Version 3 transport: the batch body and each data region are ChaCha20-sealed.
+// Version 4 transport: the batch body and each data region are ChaCha20-sealed.
 // The request ciphertext body is authenticated with SipKey0; the result
-// ciphertext body is authenticated with SipKey1 and the resulting MAC is stored
-// in the plaintext ResultMac trailer. The config page holds only the
-// loader-derived key schedule (never the master): it is copied to the stack and
-// the page copy is wiped immediately, and the stack copy is wiped on every
-// return path (PostboxJobCrypto.h).
+// ciphertext body is authenticated with SipKey1 and stored in the plaintext
+// ResultMac trailer. Per-job data regions carry streaming SipHash MACs in each
+// record's Reserved field (SipKey0 write, SipKey1 read). The config page holds
+// only the loader-derived key schedule (never the master): it is copied to the
+// stack and the page copy is wiped immediately, and the stack copy is wiped on
+// every return path (PostboxJobCrypto.h).
 //
 // TargetPid == 0 means the current (loader) process. Cross-process batches
 // resolve the target through the loader-supplied PsLookupProcessByProcessId
@@ -89,7 +90,6 @@ static bool PostboxJobLayoutOk(void* Current)
 // Runs one batch inline in the entry thread. PASSIVE_LEVEL (DriverEntry).
 bool PostboxRunJobs(const PostboxJobConfig* Config)
 {
-    PostboxJobFailure = 40;
     if (!Config) return false;
 
     // The config page is kernel memory owned by the loader. Copy the config
@@ -107,10 +107,8 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     }
     PostboxWipe(const_cast<PostboxJobConfig*>(Config), sizeof(*Config));
 
-    uint32_t ConfigError = 0;
-    if (!PostboxJobConfigValid(Cfg, &ConfigError))
+    if (!PostboxJobConfigValid(Cfg))
     {
-        PostboxJobFailure = ConfigError ? ConfigError : 40;
         PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
@@ -118,7 +116,6 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     if (Api.Version != PostboxJobApiVersion || Api.Reserved != 0 ||
         !Api.FnLookupProcess || !Api.FnDerefObject || !Api.FnCopyVirtualMemory)
     {
-        PostboxJobFailure = 50;
         PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Cfg, sizeof(Cfg));
         return false;
@@ -136,9 +133,8 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         TargetReferenced = false;
     };
 
-    auto FailEarly = [&](uint32_t Code) -> bool
+    auto FailEarly = [&]() -> bool
     {
-        PostboxJobFailure = Code;
         ReleaseTarget();
         PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Cfg, sizeof(Cfg));
@@ -147,10 +143,10 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 
     void* Current = PostboxJobCurrentProcess();
     if (!Current)
-        return FailEarly(47);
+        return FailEarly();
 
     if (!PostboxJobLayoutOk(Current))
-        return FailEarly(49);
+        return FailEarly();
 
     // The loader already derived the key schedule; copy it to the stack and
     // drop the config copy. No master key ever reaches the driver.
@@ -165,9 +161,8 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     PostboxJobBatch Batch{};
     uint8_t Chunk[PostboxJobChunkBytes] = {};
 
-    auto Fail = [&](uint32_t Code) -> bool
+    auto Fail = [&]() -> bool
     {
-        PostboxJobFailure = Code;
         ReleaseTarget();
         PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Keys, sizeof(Keys));
@@ -187,23 +182,22 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     if (HeaderStatus < 0 || HeaderDone != sizeof(Batch))
     {
         print(ERROR("PostboxJob: cannot read batch header"));
-        return Fail(42);
+        return Fail();
     }
 
     if (pb::JobBatchMac(Keys, Batch) != Cfg.Mac)
     {
         print(ERROR("PostboxJob: batch MAC mismatch"));
-        return Fail(48);
+        return Fail();
     }
 
     if (!pb::JobCryptBatch(&Batch, Keys, Cfg.Nonce, false))
-        return Fail(48);
+        return Fail();
 
-    uint32_t BatchError = 0;
-    if (!PostboxJobBatchValid(Batch, Cfg, &BatchError))
+    if (!PostboxJobBatchValid(Batch, Cfg))
     {
         print(ERROR("PostboxJob: invalid batch"));
-        return Fail(BatchError ? BatchError : 41);
+        return Fail();
     }
 
     // Verify every write job's sealed request-region MAC before resolving the
@@ -217,7 +211,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         pb::SipHashState DataMac{};
         if (!pb::JobDataMacInit(&DataMac, Keys.SipKey0, Cfg.Nonce,
                                 i, Job.Op, Job.Size))
-            return Fail(48);
+            return Fail();
 
         bool CopyOk = true;
         for (size_t Off = 0; Off < Job.Size; Off += PostboxJobChunkBytes)
@@ -240,7 +234,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         if (!CopyOk || ComputedMac != Job.Reserved)
         {
             print(ERROR("PostboxJob: data MAC mismatch"));
-            return Fail(48);
+            return Fail();
         }
     }
 
@@ -258,7 +252,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         {
             print(ERROR("PostboxJob: target process %llu not found"),
                   (unsigned long long) Cfg.TargetPid);
-            return Fail(43);
+            return Fail();
         }
         TargetProcess = Found;
         TargetReferenced = true;
@@ -267,7 +261,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
             Cfg.TargetCreateTime)
         {
             print(ERROR("PostboxJob: target create time mismatch"));
-            return Fail(44);
+            return Fail();
         }
     }
 
@@ -395,6 +389,5 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     PostboxWipe(&Batch, sizeof(Batch));
     PostboxWipe(&Cfg, sizeof(Cfg));
 
-    PostboxJobFailure = AllOk ? 0 : 46;
     return AllOk;
 }
