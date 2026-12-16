@@ -1,7 +1,9 @@
 #include <array>
-#include "seed.h"
 
-// XOR with SEED is self-inverse, so one core serves Encode and Decode; the trailing NUL is left as it is
+// SEED is a single compile definition supplied by CMake (per-tree seed from
+// the build script, or the documented fixed fallback for direct builds). XOR
+// with SEED is self-inverse, so one core serves Encode and Decode; the trailing
+// NUL is left as it is.
 template<typename T, size_t N>
 constexpr std::array<T, N> XorSeed(const std::array<T, N> &In)
 {
@@ -35,11 +37,10 @@ constexpr std::array<char, N> EncodeBytes(const std::array<char, N> &Bytes)
     return XorSeed(Bytes);
 }
 
-// Encoded export-name storage for the debug/test name codec. One pass of
-// XorSeed over ASCII letters puts every byte in 0x80..0xFF (SEED's low byte 0x99
-// flips the high bits), so the mapped image's .rdata carries neither plaintext
-// nor fixed-key-decipherable names, and no content byte collapses to NUL. Decode is the
-// same XOR into a stack buffer, wiped after the name is used
+// Encoded export-name storage for the debug/test name codec. SEED's low byte
+// has bit 0x80 set (enforced by CMake), so XOR over ASCII names puts every byte
+// in 0x80..0xFF and no content byte collapses to NUL. Decode is the same XOR
+// into a stack buffer, wiped after the name is used.
 struct EncodedName
 {
     char Bytes[40];

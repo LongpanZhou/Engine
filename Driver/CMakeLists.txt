@@ -8,10 +8,19 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/vendor/")
 find_package(CrossWDK REQUIRED)
 
-# Fixed seed: the compile-time encoder and runtime decoder must agree.
-set(SEED_VALUE 20261017)
-file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/seed.h"
-     "#pragma once\n#define SEED ${SEED_VALUE}\n")
+# Compile-time XOR seed shared by the encoder and runtime decoder.
+# scripts/build-postbox.ps1 passes a deterministic per-tree seed computed from
+# sorted tracked source content (line endings normalized). Direct CMake builds
+# without the script fall back to this fixed value. The low byte must keep bit
+# 0x80 set so EncodeName over ASCII names stays high-bit-set and NUL-free.
+set(SEED_VALUE "20261017" CACHE STRING "Compile-time string XOR seed")
+if(NOT SEED_VALUE MATCHES "^(0[xX][0-9a-fA-F]+|[0-9]+)$")
+  message(FATAL_ERROR "SEED_VALUE must be decimal or 0x-prefixed")
+endif()
+math(EXPR _seed_low "${SEED_VALUE} & 0x80")
+if(NOT _seed_low)
+  message(FATAL_ERROR "SEED_VALUE low byte must have bit 0x80 set")
+endif()
 
 # DEBUG_BUILD enables print(); the default build is the stealth release.
 option(DEBUG_BUILD "Compile with print() output enabled" OFF)
