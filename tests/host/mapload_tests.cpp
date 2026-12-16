@@ -71,6 +71,11 @@ namespace mapload {
         std::printf("\n");
         va_end(args);
     }
+    static void DecodeLogFmt(char* out, const uint8_t* in, size_t n)
+    {
+        for (size_t i = 0; i < n; ++i)
+            out[i] = static_cast<char>(in[i] ^ mapload::obf::Mask(i));
+    }
     static bool EnablePrivilege(const char*) { return true; }
     // Configurable workspace root for LoadConfig("") tests.
     static char g_TestWorkspaceRoot[MAX_PATH] = {};
