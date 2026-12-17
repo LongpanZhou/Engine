@@ -1,11 +1,8 @@
 ### Driver
-At some point in the future, once getting into more "Advanced" stuff this will not be maintained...
-
-The job-only driver is a one-shot manually mapped Windows x64 kernel payload. The loader supplies the job config and API table, invokes DriverEntry through a software KAPC on its own thread, and unmaps the SEC_IMAGE system view after entry returns. It refuses normal SCM loading, validates the image layout and job config, runs the sealed job batch inline, and wipes keys and buffers on every return path. It contains no kernel thread, DPC, timer, work item, interrupt hook, device object, registry value, or saved state, and uses no MSR or IDT/GDT instructions.
+Engine-ci is the job-only Windows x64 kernel driver. It is a one-shot manually mapped payload: the loader supplies the job config and API table, invokes DriverEntry through a software KAPC on its own thread, and unmaps the SEC_IMAGE system view after entry returns. It refuses normal SCM loading, validates the image layout and job config, copies the config and API table to the kernel stack and wipes the page copies, runs the sealed job batch inline, and wipes keys and buffers on every return path. It contains no kernel thread, DPC, timer, work item, interrupt hook, device object, registry value, or saved state, and uses no MSR or IDT/GDT instructions.
 
 ### User
-This is the usermode application in ring3, which handles communication and lazy imports...
-This will not be updated once getting into "Advanced" stuff
+There is no user-mode application in the current job-only profile; the loader handles single-process job batches and provider setup.
 
 ### Unfixed detection vectors
 The remaining detection surface is mostly in the loader and provider lifecycle: signed vendor drivers are loaded and unloaded per run through volatile service keys, with the pre-arm cleanup watcher, device opens, and IOCTL bursts. Loading oracle also activates its own vendor timer/DPC objects, processor-change and power callbacks, and a vendor system thread.
