@@ -2,22 +2,23 @@
 //
 // Included by main.cpp for the job-only driver. The single-process loader owns
 // a private staging buffer containing a sealed PostboxJobBatch and the sealed
-// job data. The driver runs inline in the entry thread, copies the ciphertext
-// batch to its stack, authenticates it, opens it, executes each job through the
-// loader-supplied MmCopyVirtualMemory thunk, seals the results back into the
-// buffer, and returns. There is no timer, DPC, work item, thread, or state page.
+// job data; the staging page's +0x800 region stays reserved zero. The driver
+// runs inline in the entry thread, copies the ciphertext batch to its stack,
+// authenticates it, opens it, executes each job through the loader-supplied
+// MmCopyVirtualMemory thunk, seals the results back into the buffer, and
+// returns. There is no timer, DPC, work item, thread, or state page.
 // The loader releases the system image view after the entry returns.
 //
 // Version 4 transport: the batch body and each data region are ChaCha20-sealed.
 // The request ciphertext body is authenticated with SipKey0; the result
 // ciphertext body is authenticated with SipKey1 and stored in the plaintext
 // ResultMac trailer. Per-job data regions carry streaming SipHash MACs in each
-// record's Reserved field (SipKey0 write, SipKey1 read). The entry staging
-// block holds the loader-derived key schedule and API table (never the
-// master): PostboxApcEntry copies it from the loader's user staging buffer
-// into a kernel stack block and zeroes the user buffer before DriverEntry runs,
-// the view page never carries it, and the stack copy is wiped on every return
-// path (PostboxJobCrypto.h).
+// record's Reserved field (SipKey0 write, SipKey1 read). The entry block holds
+// the loader-derived key schedule and API table (never the master):
+// PostboxApcEntry copies it from the loader's user-mode config image into a
+// kernel stack block and zeroes the user block before DriverEntry runs, the
+// view page never carries it, and the stack copy is wiped on every return path
+// (PostboxJobCrypto.h).
 //
 // TargetPid == 0 means the current (loader) process. Cross-process batches
 // resolve the target through the loader-supplied PsLookupProcessByProcessId
@@ -84,7 +85,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     if (!Config) return false;
 
     // Config points at the kernel stack entry block PostboxApcEntry copied
-    // from the loader staging buffer. Copy the config struct and the API thunk
+    // from the loader config image. Copy the config struct and the API thunk
     // table out of it, then wipe both stack regions immediately: the loader
     // only reads the status word at +0x900 and owns the KAPC at +0x800 in the
     // view page. Stack copies are wiped on every return path.

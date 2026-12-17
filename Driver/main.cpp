@@ -29,9 +29,9 @@ using namespace intrin;
 
 // Writable image page anchor. The loader places the entry bootstrap, KAPC
 // slot, and status word in this page after the view warm write makes it a
-// private copy; the config/API block stays in loader memory and is copied into
-// the loader staging buffer inside the entry shot. DriverEntry reaches the
-// copied block through RegistryPath, not this byte.
+// private copy; the config/API block stays in loader memory and its user VA is
+// handed to the entry KAPC inside the entry shot. DriverEntry reaches the
+// copied kernel stack block through RegistryPath, not this byte.
 extern "C" __attribute__((used, retain)) volatile uint32_t PostboxViewData = 1;
 
 // Compiler-generated bulk copies and zero-initialization call these symbols.
@@ -77,8 +77,8 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
     }
 
     // RegistryPath is the kernel stack entry block PostboxApcEntry copied from
-    // the loader staging buffer; the view control prefix and dead KAPC slot
-    // were wiped there before the copy.
+    // the loader's user-mode config/API block; the view control prefix and dead
+    // KAPC slot were wiped there before the copy.
     const auto* JobConfig = reinterpret_cast<const PostboxJobConfig*>(RegistryPath);
     if (JobConfig->Magic != RuntimeJobConfigMagic())
     {
@@ -88,9 +88,9 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 
     // The loader mapped the job image as a SEC_IMAGE system view with per-section
     // PTE permissions; this pass verifies that split on the entry CPU.
-    // Failure is fail-closed; wipe the staged config copy (derived keys, target
-    // binding, layout, MAC) now. PostboxApcEntry wipes the rest of the entry
-    // block, including the API table, after this return.
+    // Failure is fail-closed; wipe the entry-block config copy (derived keys,
+    // target binding, layout, MAC) now. PostboxApcEntry wipes the rest of the
+    // entry block, including the API table, after this return.
     print(INFO("DriverEntry: step 0.1 ProtectImageSectionsLayout()"));
     if (!ProtectImageSectionsLayout(&JobConfig->Layout))
     {
@@ -141,10 +141,11 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 // KAPC normal routine installed by the loader through its RVA. The KAPC
 // kernel routine is a no-op ntoskrnl stub, so KiDeliverApc calls this routine
 // at PASSIVE_LEVEL in the loader's own thread. NormalContext is the view
-// control anchor, SystemArgument1 is the loader's staged config/API v3 block,
-// and SystemArgument2 is the status word; no kernel thread, event, wait, or
-// handle is created. The build map supplies this routine's RVA to the loader,
-// so the image carries no export directory or name.
+// control anchor, SystemArgument1 is the user VA of the loader's config/API v3
+// block (its stack image), and SystemArgument2 is the status word; no kernel
+// thread, event, wait, or handle is created. The build map supplies this
+// routine's RVA to the loader, so the image carries no export directory or
+// name.
 extern "C" __attribute__((used, retain)) void PostboxApcEntry(
     void* NormalContext, void* SystemArgument1, void* SystemArgument2)
 {
@@ -152,10 +153,10 @@ extern "C" __attribute__((used, retain)) void PostboxApcEntry(
     auto* Status = SystemArgument2
         ? reinterpret_cast<uint32_t*>(SystemArgument2) : nullptr;
 
-    // Same layout as the loader staging block: PostboxJobConfig at +0 and the
-    // API v3 table at PostboxJobApiOffset. The copy lives on the kernel stack
-    // so the view page never holds derived keys, layout, target, nonce, MAC,
-    // or API pointers past the bootstrap step.
+    // Same layout as the loader config/API image: PostboxJobConfig at +0 and
+    // the API v3 table at PostboxJobApiOffset. The copy lives on the kernel
+    // stack so the view page never holds derived keys, layout, target, nonce,
+    // MAC, or API pointers past the bootstrap step.
     struct EntryBlock
     {
         PostboxJobConfig Config;

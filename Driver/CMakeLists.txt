@@ -4,7 +4,7 @@ project(Driver)
 # Language standard: 23 comes from wdk_add_driver (CXX_STANDARD 23 + REQUIRED).
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# crosswdk supplies the WDK libraries, kernel build flags, and linker entry point.
+# crosswdk supplies the WDK compile flags, libraries, and include directory.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/vendor/")
 find_package(CrossWDK REQUIRED)
 
@@ -36,18 +36,17 @@ endif()
 # the entry once, PostboxRunJobs executes the sealed batch inline, and the loader
 # frees the image after the entry returns.
 
-set(DRIVER_SOURCES main.cpp)
-wdk_add_driver(Driver ${DRIVER_SOURCES})
-
-list(REMOVE_DUPLICATES VARIANT_DEFINES)
-target_compile_definitions(Driver
+# Compile the freestanding driver translation unit as a COFF object with clang
+# and link it with MSVC link.exe. link.exe cannot consume LLVM bitcode, so this
+# path is non-LTO; the vendor _start wrapper is omitted because the PE entry is
+# DriverEntry directly (run_static_initializers is never called on this path).
+add_library(DriverObject OBJECT main.cpp)
+target_compile_definitions(DriverObject
         PRIVATE SEED=${SEED_VALUE} ${VARIANT_DEFINES} _ITERATOR_DEBUG_LEVEL=0
 )
-
-# Size/codegen flags. The vendor already supplies -O3; -Os replaces it.
-target_compile_options(Driver PRIVATE
+target_compile_options(DriverObject PRIVATE
+        ${WDK_COMPILE_FLAGS}
         -Os
-        -flto
         -ffunction-sections
         -fdata-sections
         -fno-unwind-tables
@@ -57,22 +56,45 @@ target_compile_options(Driver PRIVATE
         -falign-functions=1
         -falign-loops=1
 )
-
-target_link_options(Driver PRIVATE
-        -Wl,--subsystem,native
-        # Native driver version fields and no Terminal Server aware flag match
-        # MSVC /DRIVER output; DYNAMIC_BASE is cleared after link.
-        -Wl,--major-os-version=10
-        -Wl,--minor-os-version=0
-        -Wl,--major-subsystem-version=10
-        -Wl,--minor-subsystem-version=0
-        -Wl,--disable-tsaware
-        -Wl,--gc-sections
-        -Wl,--icf=all
-        -Wl,--strip-all
-        # Use DriverEntry directly as the PE entry point instead of CrossWDK's
-        # _start ctor-walk wrapper; placed after its -Wl,-e,_start option.
-        -Wl,-e,_Z11DriverEntryPN3win13DRIVER_OBJECTEPNS_14UNICODE_STRINGE
-        "-Wl,-Map=${CMAKE_BINARY_DIR}/Driver.map"
-        -flto
+target_include_directories(DriverObject SYSTEM PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/include"
 )
+set_target_properties(DriverObject PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+)
+
+# The vcvars environment prepends the Visual Studio MSVC toolchain; the hint
+# keeps the Preview 14.44 linker selectable when configure runs from it.
+find_program(DRIVER_LINK_EXE NAMES link.exe
+        HINTS "C:/Program Files/Microsoft Visual Studio/2022/Preview/VC/Tools/MSVC/14.44.35112/bin/Hostx64/x64"
+)
+if(NOT DRIVER_LINK_EXE)
+    message(FATAL_ERROR "MSVC link.exe not found (run configure from a VS x64 environment)")
+endif()
+
+# /DRIVER sets NOT_PAGED sections, native version fields, and the checksum;
+# /FIXED strips relocations and clears DYNAMIC_BASE. /NOCOFFGRPINFO and
+# /EMITVOLATILEMETADATA:NO omit linker POGO section-contribution names and
+# volatile metadata so no plaintext symbols remain; /Brepro keeps the link
+# deterministic and adds a REPRO debug entry that pe-scrub-driver.py clears.
+# /INCLUDE keeps the APC entry and the writable .data anchor from /OPT:REF.
+set(DRIVER_ENTRY "_Z11DriverEntryPN3win13DRIVER_OBJECTEPNS_14UNICODE_STRINGE")
+set(DRIVER_OUT "${CMAKE_BINARY_DIR}/Driver.sys")
+set(DRIVER_MAP "${CMAKE_BINARY_DIR}/Driver.map")
+add_custom_command(
+        OUTPUT "${DRIVER_OUT}" "${DRIVER_MAP}"
+        COMMAND "${DRIVER_LINK_EXE}" /NOLOGO $<TARGET_OBJECTS:DriverObject>
+                "/OUT:${DRIVER_OUT}" "/MAP:${DRIVER_MAP}"
+                /DRIVER /SUBSYSTEM:NATIVE,10.0 /FIXED /NODEFAULTLIB
+                "/ENTRY:${DRIVER_ENTRY}"
+                /INCLUDE:PostboxApcEntry /INCLUDE:PostboxViewData
+                /OPT:REF /OPT:ICF /NOCOFFGRPINFO /EMITVOLATILEMETADATA:NO
+                /Brepro /DEBUG:NONE /MANIFEST:NO /PDB:NONE
+                /STACK:0x4000,0x1000
+        DEPENDS DriverObject
+        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        COMMAND_EXPAND_LISTS
+        VERBATIM
+)
+add_custom_target(Driver ALL DEPENDS "${DRIVER_OUT}")

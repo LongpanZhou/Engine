@@ -92,9 +92,9 @@ inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
 // the sealed body and from the result MAC. Each job's Reserved field carries
 // the sealed-region data MAC: write regions use SipKey0, result read regions
 // use SipKey1. The loader derives the key schedule from the master on its own
-// stack and passes only the derived keys in the staged entry block; the driver
-// consumes and wipes them (PostboxJobCrypto.h). The staging buffer never
-// carries plaintext target VAs, sizes, or data.
+// stack and passes only the derived keys in the config/API entry block; the
+// driver consumes and wipes them (PostboxJobCrypto.h). The staging buffer
+// never carries keys, plaintext target VAs, sizes, or data.
 // ---------------------------------------------------------------------------
 
 // Non-ASCII tags: the job config/batch must not add a plaintext "PBJ1"/"BJB1"
@@ -206,8 +206,8 @@ static_assert(offsetof(PostboxJobConfig, Layout) == 0x78, "job config Layout off
 static_assert(offsetof(PostboxJobConfig, Mac) == 0x138, "job config tail offset changed");
 
 // Optional kernel-API thunk table. The loader fills it with resolved ntoskrnl
-// pointers and places it in the staging block after PostboxJobConfig; the
-// driver copies the staged block at entry and wipes it before running.
+// pointers and places it in the config/API block after PostboxJobConfig; the
+// driver copies that block at entry and wipes it before running.
 constexpr uint32_t PostboxJobApiOffset = 0x200;
 constexpr uint32_t PostboxJobApiVersion = 3;
 struct PostboxJobApi
@@ -241,11 +241,11 @@ static_assert(PostboxJobStatusOffset + sizeof(uint32_t) <= 0x1000,
               "status word exceeds the view control page");
 
 // Entry bootstrap stored at the view control anchor before the entry KAPC is
-// linked. It carries only the two kernel thunks needed to copy the staged
-// config/API block into the driver, so derived keys, layout, target, nonce,
-// MAC, and the API table stay out of the view page. The driver wipes the
-// anchor prefix and dead KAPC slot before the copy and zeroes the staging
-// block after it.
+// linked. It carries only the two kernel thunks needed to copy the config/API
+// block from loader memory into the driver, so derived keys, layout, target,
+// nonce, MAC, and the API table stay out of the view page. The driver wipes the
+// anchor prefix and dead KAPC slot before the copy and zeroes the loader block
+// after it.
 struct PostboxEntryBootstrap
 {
     uint64_t FnCopyVirtualMemory;   // MmCopyVirtualMemory
@@ -259,10 +259,13 @@ static_assert(offsetof(PostboxEntryBootstrap, FnGetCurrentProcess) == 0x08,
 static_assert(sizeof(PostboxEntryBootstrap) <= PostboxJobApiOffset,
               "entry bootstrap overlaps the API slot");
 
-// Loader staging layout: PostboxJobConfig at +0 and PostboxJobApi at +0x200 in
-// one contiguous block inside the private RW job staging buffer, after the
-// sealed batch and before the first job data page. The driver copies the block
-// from that user address at entry and zeroes it before running.
+// Loader staging page layout: the sealed batch occupies the start of the first
+// page and the region at PostboxJobEntryBlockOffset (+0x800) is reserved zero
+// space before the first job data page at +0x1000. The loader re-zeroes that
+// region on every path. The config/API entry block (PostboxJobConfig at +0 and
+// PostboxJobApi at +0x200) is prepared in loader stack memory and handed to
+// the KAPC by user VA; the driver copies it from that address at entry and
+// zeroes it before running.
 constexpr uint32_t PostboxJobEntryBlockOffset = 0x800;
 constexpr uint32_t PostboxJobEntryBlockSize =
     PostboxJobApiOffset + sizeof(PostboxJobApi);

@@ -1465,6 +1465,56 @@ static void TestExtractPteBasesFromCode()
     CHECK(!mapload::ExtractPteBasesFromCode(wrongGuard, sizeof(wrongGuard), &outPte, &outPfn));
 }
 
+static void TestDecodeKiProcessorBlockVa()
+{
+    const uint64_t nt = 0xFFFFF80000000000ull;
+    const uint64_t image = 0x1100000ull;
+    const uint64_t fn = nt + 0x514400ull;
+    const uint64_t kpb = nt + 0xCFDCC0ull;
+    uint8_t stub[14] = {0x8B, 0xC1, 0x48, 0x8D, 0x0D, 0, 0, 0, 0,
+                        0x48, 0x8B, 0x04, 0xC1, 0xC3};
+    const int32_t disp = static_cast<int32_t>(kpb - (fn + 9));
+    memcpy(stub + 5, &disp, sizeof(disp));
+
+    uint64_t out = 0;
+    CHECK(mapload::DecodeKiProcessorBlockVa(stub, sizeof(stub), fn, nt, image,
+                                            &out));
+    CHECK(out == kpb);
+
+    // Short windows, null arguments, and a changed stub fail closed.
+    CHECK(!mapload::DecodeKiProcessorBlockVa(stub, 13, fn, nt, image, &out));
+    CHECK(!mapload::DecodeKiProcessorBlockVa(stub, sizeof(stub), fn, nt, image,
+                                             nullptr));
+    CHECK(!mapload::DecodeKiProcessorBlockVa(nullptr, sizeof(stub), fn, nt,
+                                             image, &out));
+    uint8_t bad[14];
+    memcpy(bad, stub, sizeof(stub));
+    bad[13] = 0xCC;
+    CHECK(!mapload::DecodeKiProcessorBlockVa(bad, sizeof(bad), fn, nt, image,
+                                             &out));
+
+    // The decoded array must stay aligned and inside the nt image.
+    int32_t misaligned = disp + 1;
+    memcpy(stub + 5, &misaligned, sizeof(misaligned));
+    CHECK(!mapload::DecodeKiProcessorBlockVa(stub, sizeof(stub), fn, nt, image,
+                                             &out));
+    memcpy(stub + 5, &disp, sizeof(disp));
+    CHECK(!mapload::DecodeKiProcessorBlockVa(stub, sizeof(stub), fn, nt,
+                                             kpb - nt, &out));
+    CHECK(!mapload::DecodeKiProcessorBlockVa(stub, sizeof(stub), nt + image, nt,
+                                             image, &out));
+
+    // A backward RIP-relative displacement is accepted when in bounds.
+    const uint64_t fn2 = nt + 0xD00000ull;
+    const int32_t disp2 = static_cast<int32_t>(kpb - (fn2 + 9));
+    uint8_t stub2[14];
+    memcpy(stub2, stub, sizeof(stub));
+    memcpy(stub2 + 5, &disp2, sizeof(disp2));
+    CHECK(mapload::DecodeKiProcessorBlockVa(stub2, sizeof(stub2), fn2, nt,
+                                            image, &out));
+    CHECK(out == kpb);
+}
+
 static void TestWorkspaceRootWalk()
 {
     // The walk starts at the executable's directory and returns the parent of
@@ -1793,6 +1843,7 @@ static void RunMaploadUnitTests()
     TestFillPostboxImageLayout();
     TestSelectViewConfigRva();
     TestExtractPteBasesFromCode();
+    TestDecodeKiProcessorBlockVa();
     TestWorkspaceRootWalk();
 
     TestZeroSectionByName();
