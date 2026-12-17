@@ -1331,6 +1331,23 @@ static void TestFillPostboxImageLayout()
     CHECK(pdataRNx);
     CHECK(rdataRNx);
 
+    // Not-paged is a residency property; layout protections still follow only
+    // execute/write/discardable characteristics.
+    auto notPaged = file;
+    auto* nsecs = IMAGE_FIRST_SECTION(NtHeaders(notPaged));
+    for (WORD i = 0; i < NtHeaders(notPaged)->FileHeader.NumberOfSections; ++i)
+        nsecs[i].Characteristics |= IMAGE_SCN_MEM_NOT_PAGED;
+    CHECK(mapload::FillPostboxImageLayout(notPaged, 0x1000, 0x2000, 0x3000, &L));
+    CHECK(L.SectionCount == 5);
+    bool npTextRx = false, npDataRNx = false;
+    for (uint32_t i = 1; i < L.SectionCount; ++i)
+    {
+        if (L.Sections[i].Rva == 0x1000) npTextRx = L.Sections[i].Flags == PostboxPageRx;
+        if (L.Sections[i].Rva == 0x2A00) npDataRNx = L.Sections[i].Flags == PostboxPageRNx;
+    }
+    CHECK(npTextRx);
+    CHECK(npDataRNx);
+
     auto discard = file;
     IMAGE_FIRST_SECTION(NtHeaders(discard))[1].Characteristics |=
         IMAGE_SCN_MEM_DISCARDABLE;
@@ -1552,6 +1569,46 @@ static void TestOrphanSweepHelpers()
     CHECK(!BatchSlotsAvailable(kFloor + 510, 511));
     CHECK(!BatchSlotsAvailable(0, 1));
 
+    // Module-range checks: a single range lookup stays overflow-safe, while
+    // full coverage can chain adjacent or overlapping module ranges.
+    const std::vector<ModuleRange> moduleRanges = {
+        {0xFFFFF80020000000ull, 0x200000ull},
+        {0xFFFFF80020180000ull, 0x200000ull},
+        {0xFFFFF80020380000ull, 0x80000ull},
+        {0xFFFFFFFFFFFFF000ull, 0x2000ull},
+        {0xFFFFF80030000000ull, 0},
+    };
+    CHECK(RangeInsideModule(0xFFFFF80020001000ull, 0x1000ull, moduleRanges));
+    CHECK(RangeInsideModule(0xFFFFF800201FFFFFULL, 1, moduleRanges));
+    CHECK(!RangeInsideModule(0xFFFFF80020400000ull, 1, moduleRanges));
+    CHECK(!RangeInsideModule(0xFFFFF80020000000ull, 0, moduleRanges));
+    CHECK(!RangeInsideModule(0xFFFFF8001FFFF000ull, 0x2000ull, moduleRanges));
+    CHECK(RangeCoveredByModules(0xFFFFF80020000000ull, 0x400000ull,
+                                moduleRanges));
+    CHECK(RangeCoveredByModules(0xFFFFF80020180000ull, 0x280000ull,
+                                moduleRanges));
+    CHECK(!RangeCoveredByModules(0xFFFFF80020000000ull, 0x400001ull,
+                                 moduleRanges));
+    CHECK(!RangeCoveredByModules(0xFFFFF8001FFFF000ull, 0x1000ull,
+                                 moduleRanges));
+    CHECK(!RangeCoveredByModules(0xFFFFF80020380000ull, 0x80001ull,
+                                 moduleRanges));
+    CHECK(!RangeCoveredByModules(0xFFFFF80020000000ull, 0, moduleRanges));
+    CHECK(!RangeCoveredByModules(0xFFFFFFFFFFFFF000ull, 0x2000ull,
+                                 moduleRanges));
+    CHECK(!RangeCoveredByModules(0xFFFFF80020000000ull, 0x400000ull,
+                                 std::vector<ModuleRange>{}));
+
+    // Higher-level table entries only descend for present non-large entries
+    // without effective NX; leaf protection bits do not change that decision.
+    CHECK(TableEntryMayMapExecutablePage(0x0000000127261121ull));
+    CHECK(TableEntryMayMapExecutablePage(0x000000014A363121ull));
+    CHECK(TableEntryMayMapExecutablePage(0x0000000000000001ull));
+    CHECK(!TableEntryMayMapExecutablePage(0));
+    CHECK(!TableEntryMayMapExecutablePage(0x00000000000000A1ull));
+    CHECK(!TableEntryMayMapExecutablePage(0x8000000127261121ull));
+    CHECK(!TableEntryMayMapExecutablePage(0x80000001272611A1ull));
+
     // Runtime SystemVaRegions validation: canonical 512GB-aligned base and
     // aligned nonzero size, capped at 16TB. The 512GB view region is valid.
     uint64_t base = 0, size = 0;
@@ -1679,6 +1736,23 @@ static void TestOrphanSweepHelpers()
     CHECK(ValidateOrphanEntry(entryPage, sizeof(entryPage), profile));
     entryPage[entryRva & 0xFFF] ^= 1;
     CHECK(!ValidateOrphanEntry(entryPage, sizeof(entryPage), profile));
+
+    // Candidate and validation-page formulas pinned on a non-2MB-aligned view
+    // base. A page already present in the fingerprint batch is reused only for
+    // the exact same VA.
+    const uint64_t viewBase = 0xFFFFF800DB860000ull;
+    CHECK(MatchedPageCandidateVa(viewBase + 0x1000, 0x1000) == viewBase);
+    CHECK(MatchedPageCandidateVa(viewBase + 0x2000, 0x2000) == viewBase);
+    CHECK(MatchedPageCandidateVa(viewBase + 0x3000, 0x2123) == viewBase + 0x1000);
+    CHECK(OrphanEntryPageVa(viewBase, 0x120C) == viewBase + 0x1000);
+    CHECK(OrphanEntryPageVa(viewBase, 0x0FFF) == viewBase);
+    CHECK(OrphanEntryPageVa(viewBase, 0x2000) == viewBase + 0x2000);
+    uint8_t samplePage[4] = {};
+    CHECK(CachedPageData(viewBase + 0x1000, viewBase + 0x1000, samplePage) ==
+          samplePage);
+    CHECK(CachedPageData(viewBase, viewBase + 0x1000, samplePage) == nullptr);
+    CHECK(CachedPageData(viewBase + 0x1000, viewBase + 0x1000, nullptr) ==
+          nullptr);
 
     file[0] = 0;
     CHECK(!BuildImageProfile(file, &profile));

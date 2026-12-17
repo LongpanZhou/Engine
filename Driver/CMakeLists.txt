@@ -60,6 +60,13 @@ target_compile_options(Driver PRIVATE
 
 target_link_options(Driver PRIVATE
         -Wl,--subsystem,native
+        # Native driver version fields and no Terminal Server aware flag match
+        # MSVC /DRIVER output; DYNAMIC_BASE is cleared after link.
+        -Wl,--major-os-version=10
+        -Wl,--minor-os-version=0
+        -Wl,--major-subsystem-version=10
+        -Wl,--minor-subsystem-version=0
+        -Wl,--disable-tsaware
         -Wl,--gc-sections
         -Wl,--icf=all
         -Wl,--strip-all
