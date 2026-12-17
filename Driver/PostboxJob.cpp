@@ -12,10 +12,12 @@
 // The request ciphertext body is authenticated with SipKey0; the result
 // ciphertext body is authenticated with SipKey1 and stored in the plaintext
 // ResultMac trailer. Per-job data regions carry streaming SipHash MACs in each
-// record's Reserved field (SipKey0 write, SipKey1 read). The config page holds
-// only the loader-derived key schedule (never the master): it is copied to the
-// stack and the page copy is wiped immediately, and the stack copy is wiped on
-// every return path (PostboxJobCrypto.h).
+// record's Reserved field (SipKey0 write, SipKey1 read). The entry staging
+// block holds only the loader-derived key schedule (never the master):
+// PostboxApcEntry copies it from the loader's user buffer into a kernel stack
+// block and zeroes the user buffer before DriverEntry runs, the view page
+// never carries it, and the stack copy is wiped on every return path
+// (PostboxJobCrypto.h).
 //
 // TargetPid == 0 means the current (loader) process. Cross-process batches
 // resolve the target through the loader-supplied PsLookupProcessByProcessId
@@ -81,10 +83,11 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
 {
     if (!Config) return false;
 
-    // The config page is kernel memory owned by the loader. Copy the config
-    // struct and the API thunk table from the page tail, then wipe both page
-    // regions immediately: the loader only reads the status word at +0x900 and
-    // owns the KAPC at +0x800. Stack copies are wiped on every return path.
+    // Config points at the kernel stack entry block PostboxApcEntry copied
+    // from the loader staging buffer. Copy the config struct and the API thunk
+    // table out of it, then wipe both stack regions immediately: the loader
+    // only reads the status word at +0x900 and owns the KAPC at +0x800 in the
+    // view page. Stack copies are wiped on every return path.
     PostboxJobConfig Cfg = *Config;
     PostboxJobApi Api{};
     {

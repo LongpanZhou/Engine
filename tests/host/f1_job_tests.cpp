@@ -112,6 +112,14 @@ static void TestAbi()
     CHECK(PostboxJobApcOffset + PostboxJobApcSize <= PostboxJobStatusOffset);
     CHECK(PostboxJobStatusOffset + sizeof(uint32_t) <= 0x1000);
 
+    CHECK(sizeof(PostboxEntryBootstrap) == 0x10);
+    CHECK(offsetof(PostboxEntryBootstrap, FnCopyVirtualMemory) == 0x00);
+    CHECK(offsetof(PostboxEntryBootstrap, FnGetCurrentProcess) == 0x08);
+    CHECK(PostboxJobEntryBlockOffset == 0x800);
+    CHECK(PostboxJobEntryBlockSize == 0x240);
+    CHECK(sizeof(PostboxJobBatch) <= PostboxJobEntryBlockOffset);
+    CHECK(PostboxJobEntryBlockOffset + PostboxJobEntryBlockSize <= 0x1000);
+
     CHECK(PostboxJobConfigMagic == 0x8F3A27C1);
     CHECK(PostboxJobConfigVersion == 6);
     CHECK(PostboxJobBatchMagic == 0x9B4D62E5);
@@ -604,6 +612,27 @@ static void TestBatchSealFlow()
     CHECK(pb::JobResultMac(keys, badBody) != bodyReceived);
 }
 
+static void TestEntryBootstrap()
+{
+    const PostboxEntryBootstrap ok{0xFFFFF80012345678ull, 0xFFFFF8009ABCDEF0ull};
+    CHECK(PostboxEntryBootstrapValid(ok));
+    CHECK(PostboxKernelFunctionPtr(0xFFFF800000000000ull));
+    CHECK(!PostboxKernelFunctionPtr(0x00007FF612345678ull));
+    CHECK(!PostboxEntryBootstrapValid({0, ok.FnGetCurrentProcess}));
+    CHECK(!PostboxEntryBootstrapValid({ok.FnCopyVirtualMemory, 0}));
+    CHECK(!PostboxEntryBootstrapValid({0x00007FF612345678ull, ok.FnGetCurrentProcess}));
+    CHECK(!PostboxEntryBootstrapValid({ok.FnCopyVirtualMemory, 0x1234ull}));
+
+    const uint64_t BlockSize = PostboxJobEntryBlockSize;
+    CHECK(PostboxEntryBlockRangeValid(0x10000, BlockSize));
+    CHECK(PostboxEntryBlockRangeValid(PostboxUserLimit - BlockSize, BlockSize));
+    CHECK(!PostboxEntryBlockRangeValid(0, BlockSize));
+    CHECK(!PostboxEntryBlockRangeValid(0x10004, BlockSize));
+    CHECK(!PostboxEntryBlockRangeValid(0x10000, 0));
+    CHECK(!PostboxEntryBlockRangeValid(PostboxUserLimit, BlockSize));
+    CHECK(!PostboxEntryBlockRangeValid(PostboxUserLimit - BlockSize + 8, BlockSize));
+}
+
 int main()
 {
     TestAbi();
@@ -613,6 +642,7 @@ int main()
     TestDataMac();
     TestJobCrypto();
     TestBatchSealFlow();
+    TestEntryBootstrap();
 
     return Summary("kf_f1_job_tests");
 }

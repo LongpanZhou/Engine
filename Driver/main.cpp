@@ -27,41 +27,25 @@ using namespace intrin;
 #include "../Common/PostboxJobCrypto.h" // sealed job batch/data helpers
 #include "PostboxJob.cpp" // job-only batch: one map, one entry, N jobs, one teardown
 
-// Writable image page anchor. The loader places the job config, API table,
-// KAPC slot, and status word in this page after the view warm write makes it a
-// private copy; DriverEntry reaches them through RegistryPath, not this byte.
+// Writable image page anchor. The loader places the entry bootstrap, KAPC
+// slot, and status word in this page after the view warm write makes it a
+// private copy; the config/API block stays in the loader staging buffer and is
+// copied in at entry. DriverEntry reaches the copy through RegistryPath, not
+// this byte.
 extern "C" __attribute__((used, retain)) volatile uint32_t PostboxViewData = 1;
 
 // Compiler-generated bulk copies and zero-initialization call these symbols.
 // Defining them in the driver keeps the linker from extracting the WDK kernel
 // CRT's memlib objects (memcpy.obj, memset.obj, cpuinfo.obj), which carry
 // unwind metadata in .pdata and a CPU-feature dispatcher that writes
-// __isa_info in .data. The Windows x64 ABI keeps DF clear; the inline asm and
-// volatile backward loop keep these routines opaque to loop-idiom recognition
-// so they cannot call themselves.
+// __isa_info in .data. The job-only driver never emits a memmove call, so only
+// memcpy and memset are defined here. The Windows x64 ABI keeps DF clear; the
+// inline asm keeps these routines opaque to loop-idiom recognition so they
+// cannot call themselves.
 extern "C" __attribute__((noinline, used)) void* memcpy(void* Dst, const void* Src, size_t Size)
 {
     void* const Out = Dst;
     __asm__ volatile("rep movsb" : "+D"(Dst), "+S"(Src), "+c"(Size) : : "memory");
-    return Out;
-}
-
-extern "C" __attribute__((noinline, used)) void* memmove(void* Dst, const void* Src, size_t Size)
-{
-    void* const Out = Dst;
-    const uintptr_t D = reinterpret_cast<uintptr_t>(Dst);
-    const uintptr_t S = reinterpret_cast<uintptr_t>(Src);
-    if (D <= S || D - S >= Size)
-    {
-        __asm__ volatile("rep movsb" : "+D"(Dst), "+S"(Src), "+c"(Size) : : "memory");
-    }
-    else
-    {
-        volatile uint8_t* DstEnd = static_cast<uint8_t*>(Dst) + Size;
-        const volatile uint8_t* SrcEnd = static_cast<const uint8_t*>(Src) + Size;
-        while (Size--)
-            *--DstEnd = *--SrcEnd;
-    }
     return Out;
 }
 
@@ -92,6 +76,9 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         return static_cast<win::ntstatus>(0xC0000001);
     }
 
+    // RegistryPath is the kernel stack entry block PostboxApcEntry copied from
+    // the loader staging buffer; the view control prefix and dead KAPC slot
+    // were wiped there before the copy.
     const auto* JobConfig = reinterpret_cast<const PostboxJobConfig*>(RegistryPath);
     if (JobConfig->Magic != RuntimeJobConfigMagic())
     {
@@ -99,20 +86,11 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         return static_cast<win::ntstatus>(0xC0000001);
     }
 
-    // KiDeliverApc copies KernelRoutine, NormalRoutine, and the argument
-    // fields into its own frame before calling PostboxApcEntry, so the
-    // loader-built KAPC in the config page is dead by the time DriverEntry
-    // runs. Clear it before layout verification and the job batch so the page
-    // does not expose the thread, ntoskrnl, or image-view pointers during entry.
-    auto* ConfigPage = reinterpret_cast<uint8_t*>(
-        const_cast<PostboxJobConfig*>(JobConfig));
-    PostboxWipe(ConfigPage + PostboxJobApcOffset, PostboxJobApcSize);
-
     // The loader mapped the job image as a SEC_IMAGE system view with per-section
     // PTE permissions; this pass verifies that split on the entry CPU.
-    // Failure is fail-closed; wipe the whole config (derived keys, target
-    // binding, layout, MAC) now because the loader only frees the page after
-    // the entry returns.
+    // Failure is fail-closed; wipe the staged config copy (derived keys, target
+    // binding, layout, MAC) now. PostboxApcEntry wipes the rest of the entry
+    // block, including the API table, after this return.
     print(INFO("DriverEntry: step 0.1 ProtectImageSectionsLayout()"));
     if (!ProtectImageSectionsLayout(&JobConfig->Layout))
     {
@@ -162,19 +140,73 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 
 // KAPC normal routine installed by the loader through its RVA. The KAPC
 // kernel routine is a no-op ntoskrnl stub, so KiDeliverApc calls this routine
-// at PASSIVE_LEVEL in the loader's own thread. SystemArgument1 is the
-// PostboxJobConfig VA and SystemArgument2 is a status word; no kernel thread,
-// event, wait, or handle is created. The build map supplies this routine's RVA
-// to the loader, so the image carries no export directory or name.
+// at PASSIVE_LEVEL in the loader's own thread. NormalContext is the view
+// control anchor, SystemArgument1 is the loader's staged config/API v3 block,
+// and SystemArgument2 is the status word; no kernel thread, event, wait, or
+// handle is created. The build map supplies this routine's RVA to the loader,
+// so the image carries no export directory or name.
 extern "C" __attribute__((used, retain)) void PostboxApcEntry(
     void* NormalContext, void* SystemArgument1, void* SystemArgument2)
 {
-    (void) NormalContext;
-    auto* Config = SystemArgument1
-        ? reinterpret_cast<win::UNICODE_STRING*>(SystemArgument1) : nullptr;
+    auto* Control = reinterpret_cast<uint8_t*>(NormalContext);
     auto* Status = SystemArgument2
         ? reinterpret_cast<uint32_t*>(SystemArgument2) : nullptr;
 
-    const win::ntstatus St = DriverEntry(nullptr, Config);
+    // Same layout as the loader staging block: PostboxJobConfig at +0 and the
+    // API v3 table at PostboxJobApiOffset. The copy lives on the kernel stack
+    // so the view page never holds derived keys, layout, target, nonce, MAC,
+    // or API pointers past the bootstrap step.
+    struct EntryBlock
+    {
+        PostboxJobConfig Config;
+        uint8_t Reserved[PostboxJobApiOffset - sizeof(PostboxJobConfig)];
+        PostboxJobApi Api;
+    };
+    static_assert(sizeof(EntryBlock) == PostboxJobEntryBlockSize,
+                  "entry block layout changed");
+    EntryBlock Block{};
+
+    bool Copied = false;
+    if (Control)
+    {
+        PostboxEntryBootstrap Bootstrap{};
+        memcpy(&Bootstrap, Control, sizeof(Bootstrap));
+        // KiDeliverApc copied the KAPC arguments into its own frame before
+        // this call, so the control prefix and KAPC slot are dead. Wipe both
+        // before reading user memory so the view page exposes no kernel
+        // pointers during the copy, and leave only the status word behind.
+        PostboxWipe(Control, PostboxJobEntryBlockSize);
+        PostboxWipe(Control + PostboxJobApcOffset, PostboxJobApcSize);
+
+        const uint64_t BlockVa = (uint64_t) (uintptr_t) SystemArgument1;
+        if (PostboxEntryBootstrapValid(Bootstrap) &&
+            PostboxEntryBlockRangeValid(BlockVa, sizeof(Block)))
+        {
+            const auto CopyFn = reinterpret_cast<PostboxFnCopyVirtualMemory>(
+                Bootstrap.FnCopyVirtualMemory);
+            const auto GetCurrentProcess =
+                reinterpret_cast<PostboxFnGetCurrentProcess>(
+                    Bootstrap.FnGetCurrentProcess);
+            void* Current = GetCurrentProcess();
+            if (Current && IsObjectKernelPointer((uint64_t) (uintptr_t) Current) &&
+                PostboxJobCopy(CopyFn, Current, BlockVa, Current,
+                               (uint64_t) (uintptr_t) &Block,
+                               sizeof(Block), nullptr) == 0)
+            {
+                uint8_t Zeros[sizeof(EntryBlock)] = {};
+                Copied = PostboxJobCopy(CopyFn, Current,
+                                        (uint64_t) (uintptr_t) Zeros,
+                                        Current, BlockVa, sizeof(Block),
+                                        nullptr) == 0;
+                PostboxWipe(Zeros, sizeof(Zeros));
+            }
+        }
+    }
+
+    win::ntstatus St = static_cast<win::ntstatus>(0xC0000001);
+    if (Copied)
+        St = DriverEntry(nullptr, reinterpret_cast<win::UNICODE_STRING*>(&Block));
+
+    PostboxWipe(&Block, sizeof(Block));
     if (Status) *Status = static_cast<uint32_t>(St);
 }

@@ -10,8 +10,8 @@
 //
 // Key schedule: the loader derives the schedule with pb::DerivePostboxKeys on
 // its own stack, wipes the master there, and puts only the derived schedule in
-// the config page. The driver copies the schedule to its stack, wipes the page
-// immediately, and wipes the stack copy on every return path.
+// the loader staging block. The driver copies the block to its stack, zeroes
+// the staging block immediately, and wipes the stack copy on every return path.
 //
 // Nonces are domain-separated 12-byte values built from the 64-bit batch nonce:
 //   request batch  -> kJobBatchRequestDomain
