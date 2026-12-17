@@ -27,6 +27,11 @@ using namespace intrin;
 #include "../Common/PostboxJobCrypto.h" // sealed job batch/data helpers
 #include "PostboxJob.cpp" // job-only batch: one map, one entry, N jobs, one teardown
 
+// Writable image page anchor. The loader places the job config, API table,
+// KAPC slot, and status word in this page after the view warm write makes it a
+// private copy; DriverEntry reaches them through RegistryPath, not this byte.
+extern "C" __attribute__((used, retain)) volatile uint32_t PostboxViewData = 1;
+
 // Compiler-generated bulk copies and zero-initialization call these symbols.
 // Defining them in the driver keeps the linker from extracting the WDK kernel
 // CRT's memlib objects (memcpy.obj, memset.obj, cpuinfo.obj), which carry

@@ -1352,6 +1352,50 @@ static void TestFillPostboxImageLayout()
     CHECK(!mapload::FillPostboxImageLayout(badSize, 0, 0, 0, &L));
 }
 
+static void TestSelectViewConfigRva()
+{
+    PostboxImageLayout L{};
+    L.ImageSize = 0x6000;
+    L.SectionCount = 4;
+    L.Sections[0] = {0, 0x400, PostboxPageRNx, 0};
+    L.Sections[1] = {0x1000, 0x2000, PostboxPageRx, 0};
+    L.Sections[2] = {0x4000, 0x20, PostboxPageRNx, 0};
+    L.Sections[3] = {0x5000, 4, PostboxPageRwNx, 0};
+
+    uint32_t Rva = 0;
+    CHECK(mapload::SelectViewConfigRva(L, &Rva));
+    CHECK(Rva == 0x5100);
+    CHECK(!mapload::SelectViewConfigRva(L, nullptr));
+
+    // A writable section is required.
+    auto noWritable = L;
+    noWritable.Sections[3].Flags = PostboxPageRNx;
+    CHECK(!mapload::SelectViewConfigRva(noWritable, &Rva));
+    CHECK(Rva == 0);
+
+    // Initialized writable bytes may not reach into the config offset.
+    auto bytesAtOffset = L;
+    bytesAtOffset.Sections[3].Size = mapload::kViewConfigPageOffset + 1;
+    CHECK(!mapload::SelectViewConfigRva(bytesAtOffset, &Rva));
+
+    // The page must not be shared with another layout section.
+    auto shared = L;
+    shared.Sections[2].Rva = 0x5000;
+    shared.Sections[2].Size = 0x20;
+    CHECK(!mapload::SelectViewConfigRva(shared, &Rva));
+
+    // The status word must fit in the image.
+    auto tooSmall = L;
+    tooSmall.ImageSize = 0x5A00;
+    CHECK(!mapload::SelectViewConfigRva(tooSmall, &Rva));
+
+    // A section ending exactly at the config offset is accepted.
+    auto exact = L;
+    exact.Sections[3].Size = mapload::kViewConfigPageOffset;
+    CHECK(mapload::SelectViewConfigRva(exact, &Rva));
+    CHECK(Rva == 0x5100);
+}
+
 static void TestExtractPteBasesFromCode()
 {
     uint8_t code[0x40] = {};
@@ -1673,6 +1717,7 @@ static void RunMaploadUnitTests()
     TestPostboxHash();
     TestResolveDriverPath();
     TestFillPostboxImageLayout();
+    TestSelectViewConfigRva();
     TestExtractPteBasesFromCode();
     TestWorkspaceRootWalk();
 
