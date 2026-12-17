@@ -4,6 +4,28 @@ Engine-ci is the job-only Windows x64 kernel driver. It is a one-shot manually m
 ### User
 There is no user-mode application in the current job-only profile; the loader handles single-process job batches and provider setup.
 
+### Features
+
+| Feature | Explanation |
+|---|---|
+| Manual map only | The driver refuses a normal SCM load and expects a loader-supplied job config plus a SEC_IMAGE system-space view. It creates no `DriverObject`, device object, or registry value. |
+| No imports | The PE import directory is empty. External kernel APIs are resolved by the loader and passed to the driver through the API table. |
+| No exports | There is no export directory. The loader obtains `PostboxApcEntry` from `Driver.map` and embeds its RVA. |
+| One-shot execution | The loader invokes `DriverEntry` through a software KAPC on its own thread; the driver runs the sealed batch inline and returns. There is no unload path or saved state. |
+| No persistent kernel objects | No kernel thread, DPC, timer, work item, IRP hook, callback, or persistent allocation survives the call. |
+| Interrupt and MSR hygiene | No `rdmsr`/`wrmsr`, `sidt`/`lidt`, `cli`/`sti`, port I/O, IDT/GDT/IRQ hook, or NMI/DPC/ISR callback is used. |
+| Stack behavior | The driver runs on the loader thread's real kernel stack. No stack spoofing, fake unwind entry, or fake KLDR registration is performed. |
+| Image protection check | `ProtectImageSectionsLayout` verifies each retained section's PTE protections through the loader-supplied PTE self-map base: text is RX, writable sections are RW/NX, and read-only sections are R/NX. |
+| Physical and virtual memory core | Source helpers cover physical/virtual R/W, page-table walking, and self-map translation. The job-only release path keeps PTE layout verification and uses the loader-supplied `MmCopyVirtualMemory` thunk for data copies. |
+| Kernel API table | The loader passes resolved pointers for `PsLookupProcessByProcessId`, `ObfDereferenceObject`, `MmCopyVirtualMemory`, and `PsGetCurrentProcess`; the driver performs no ntoskrnl export scan. |
+| Cross-process jobs | Targets are resolved by PID, checked against `CreateTime`, and released on every exit path. Data moves through kernel-mode copies without opening the target with `PROCESS_VM_READ`. |
+| Job encryption and integrity | Sealed batch and per-job data regions use ChaCha20 encryption and SipHash-2-4 authentication; result data and result records are authenticated separately. |
+| Key and buffer wiping | The master key stays in the loader; the driver receives only the derived schedule, copies config and API data to the stack, wipes page regions immediately, and wipes stack buffers and keys on every return path. |
+| String and constant masking | Compile-time string codec and runtime-masked protocol tags and crypto constants avoid plaintext high-signal strings. Whole-image or `.text` encryption is not used. |
+| Scrubbed PE metadata | The image is relocation-free and fixed, with normal section names, zeroed DOS stub, no VERSIONINFO, no imports/exports, and no relocations. |
+| Static build profile | Job-only unity build with LTO, section garbage collection, identical-code folding, no unwind tables, and a direct `DriverEntry` PE entry. |
+| Failure handling | Every failure returns a generic failure status without stage codes. |
+
 ### Unfixed detection vectors
 The remaining detection surface is mostly in the loader and provider lifecycle: signed vendor drivers are loaded and unloaded per run through volatile service keys, with the pre-arm cleanup watcher, device opens, and IOCTL bursts. Loading oracle also activates its own vendor timer/DPC objects, processor-change and power callbacks, and a vendor system thread.
 
