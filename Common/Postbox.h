@@ -209,7 +209,7 @@ static_assert(offsetof(PostboxJobConfig, Mac) == 0x138, "job config tail offset 
 // PostboxJobConfig struct and before the KAPC slot. The loader fills it with
 // resolved ntoskrnl pointers; the driver copies and wipes it before running.
 constexpr uint32_t PostboxJobApiOffset = 0x200;
-constexpr uint32_t PostboxJobApiVersion = 2;
+constexpr uint32_t PostboxJobApiVersion = 3;
 struct PostboxJobApi
 {
     uint32_t Version;
@@ -218,8 +218,26 @@ struct PostboxJobApi
     uint64_t FnDerefObject;         // ObfDereferenceObject / ObDereferenceObject
     uint64_t FnCopyVirtualMemory;   // MmCopyVirtualMemory
     uint64_t FnGetCurrentProcess;   // PsGetCurrentProcess
+    uint64_t FnGetProcessId;        // PsGetProcessId
+    uint64_t FnGetProcessCreateTime; // PsGetProcessCreateTimeQuadPart
+    uint64_t FnGetProcessImageFileName; // PsGetProcessImageFileName
 };
-static_assert(sizeof(PostboxJobApi) == 0x28, "job API table layout changed");
+static_assert(sizeof(PostboxJobApi) == 0x40, "job API table layout changed");
+
+// Config-page tail offsets shared by the loader and the driver. The loader
+// writes PostboxJobConfig and PostboxJobApi, builds the transient KAPC at
+// PostboxJobApcOffset, and the entry returns its status word at
+// PostboxJobStatusOffset. The driver wipes the config/API regions and the dead
+// KAPC slot on entry; only the status word is written back afterwards.
+constexpr uint32_t PostboxJobApcOffset = 0x800;
+constexpr uint32_t PostboxJobApcSize = 0x58;
+constexpr uint32_t PostboxJobStatusOffset = 0x900;
+static_assert(PostboxJobApiOffset + sizeof(PostboxJobApi) <= PostboxJobApcOffset,
+              "job API table overlaps the KAPC slot");
+static_assert(PostboxJobApcOffset + PostboxJobApcSize <= PostboxJobStatusOffset,
+              "KAPC slot overlaps the status word");
+static_assert(PostboxJobStatusOffset + sizeof(uint32_t) <= 0x1000,
+              "status word exceeds the config page");
 
 inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error = nullptr)
 {

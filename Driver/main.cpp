@@ -13,17 +13,59 @@
 using namespace arch;
 using namespace intrin;
 
+#ifdef DEBUG
 #include "Crypt.cpp"   // compile-time string crypto: Encode, Decode, EncodeBytes
 #include "Scan.cpp"    // pattern parsing + PE image scanning helpers
 
 #include "MemCache.h"  // transient cache contract used by Mem.cpp
 #include "Mem.cpp"     // kernel memory: CR3, page-table walk, Access*/CopyVirtualMemory, GetNtoskrnl, GetPteBase
 #include "Process.cpp" // process & module enumeration: EnumerateEProcess, EnumerateKProcess, EnumerateModuleBaseAddress
+#endif
 
 #include "PostboxJobShared.cpp" // job-only shared helpers
 #include "../Common/PostboxCrypto.h"
 #include "../Common/PostboxJobCrypto.h" // sealed job batch/data helpers
 #include "PostboxJob.cpp" // job-only batch: one map, one entry, N jobs, one teardown
+
+// Compiler-generated bulk copies and zero-initialization call these symbols.
+// Defining them in the driver keeps the linker from extracting the WDK kernel
+// CRT's memlib objects (memcpy.obj, memset.obj, cpuinfo.obj), which carry
+// unwind metadata in .pdata and a CPU-feature dispatcher that writes
+// __isa_info in .data. The Windows x64 ABI keeps DF clear; the inline asm and
+// volatile backward loop keep these routines opaque to loop-idiom recognition
+// so they cannot call themselves.
+extern "C" __attribute__((noinline, used)) void* memcpy(void* Dst, const void* Src, size_t Size)
+{
+    void* const Out = Dst;
+    __asm__ volatile("rep movsb" : "+D"(Dst), "+S"(Src), "+c"(Size) : : "memory");
+    return Out;
+}
+
+extern "C" __attribute__((noinline, used)) void* memmove(void* Dst, const void* Src, size_t Size)
+{
+    void* const Out = Dst;
+    const uintptr_t D = reinterpret_cast<uintptr_t>(Dst);
+    const uintptr_t S = reinterpret_cast<uintptr_t>(Src);
+    if (D <= S || D - S >= Size)
+    {
+        __asm__ volatile("rep movsb" : "+D"(Dst), "+S"(Src), "+c"(Size) : : "memory");
+    }
+    else
+    {
+        volatile uint8_t* DstEnd = static_cast<uint8_t*>(Dst) + Size;
+        const volatile uint8_t* SrcEnd = static_cast<const uint8_t*>(Src) + Size;
+        while (Size--)
+            *--DstEnd = *--SrcEnd;
+    }
+    return Out;
+}
+
+extern "C" __attribute__((noinline, used)) void* memset(void* Dst, int Value, size_t Size)
+{
+    void* const Out = Dst;
+    __asm__ volatile("rep stosb" : "+D"(Dst), "+c"(Size) : "a"(Value) : "memory");
+    return Out;
+}
 
 // The job-only driver has no dynamic initializers, so DriverEntry is linked
 // directly as the image entry point (no vendor ctor-walk _start wrapper).
@@ -51,6 +93,15 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
         print(ERROR("DriverEntry: not a PostboxJobConfig"));
         return static_cast<win::ntstatus>(0xC0000001);
     }
+
+    // KiDeliverApc copies KernelRoutine, NormalRoutine, and the argument
+    // fields into its own frame before calling PostboxApcEntry, so the
+    // loader-built KAPC in the config page is dead by the time DriverEntry
+    // runs. Clear it before layout verification and the job batch so the page
+    // does not expose the thread, ntoskrnl, or image-view pointers during entry.
+    auto* ConfigPage = reinterpret_cast<uint8_t*>(
+        const_cast<PostboxJobConfig*>(JobConfig));
+    PostboxWipe(ConfigPage + PostboxJobApcOffset, PostboxJobApcSize);
 
     // The loader mapped the job image as a SEC_IMAGE system view with per-section
     // PTE permissions; this pass verifies that split on the entry CPU.

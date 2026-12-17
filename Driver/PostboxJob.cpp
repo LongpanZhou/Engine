@@ -20,8 +20,9 @@
 // TargetPid == 0 means the current (loader) process. Cross-process batches
 // resolve the target through the loader-supplied PsLookupProcessByProcessId
 // thunk and release it on every exit path with ObfDereferenceObject. The create
-// time is read directly from _EPROCESS->CreateTime. The job path imports no nt
-// exports; all kernel calls go through the loader-supplied API table.
+// time is read through the loader-supplied PsGetProcessCreateTimeQuadPart
+// accessor. The job path imports no nt exports; all kernel calls go through the
+// loader-supplied API table.
 
 // Each data transfer goes through a kernel stack chunk, so a 64 KiB job never
 // needs a pool allocation. The chunk size is a multiple of the ChaCha20 block
@@ -35,6 +36,9 @@ using PostboxFnCopyVirtualMemory = int32_t (*)(
     void* SourceProcess, uint64_t SourceVa, void* TargetProcess,
     uint64_t TargetVa, size_t Size, uint32_t PreviousMode, size_t* BytesCopied);
 using PostboxFnGetCurrentProcess = void* (*)();
+using PostboxFnGetProcessId = void* (*)(void* Process);
+using PostboxFnGetProcessCreateTime = int64_t (*)(void* Process);
+using PostboxFnGetProcessImageFileName = const uint8_t* (*)(void* Process);
 
 // Copy Size bytes between two process address spaces through MmCopyVirtualMemory.
 // KernelMode avoids user probing so kernel stack chunks and user section/target
@@ -59,16 +63,16 @@ static int32_t PostboxJobCopy(PostboxFnCopyVirtualMemory CopyFn,
     return 0;
 }
 
-// EPROCESS layout check for the job-only build. The fields below are the same
-// offsets pinned by the static asserts in Lib/structs.h.
-static bool PostboxJobLayoutOk(void* Current)
+// Layout sanity for the current process using only loader-supplied ntoskrnl
+// accessors, so the driver carries no EPROCESS field offsets.
+static bool PostboxJobLayoutOk(void* Current,
+                               PostboxFnGetProcessId GetProcessId,
+                               PostboxFnGetProcessImageFileName GetImageFileName)
 {
-    if (!Current) return false;
-    const _EPROCESS* P = (_EPROCESS*) Current;
-    if (!P->UniqueProcessId) return false;
-    if (!P->ActiveProcessLinks.Flink || !P->ActiveProcessLinks.Blink) return false;
-    if (!P->Peb) return false;
-    if (!P->ImageFileName[0]) return false;
+    if (!Current || !GetProcessId || !GetImageFileName) return false;
+    if (!GetProcessId(Current)) return false;
+    const uint8_t* ImageName = GetImageFileName(Current);
+    if (!ImageName || !ImageName[0]) return false;
     return true;
 }
 
@@ -100,7 +104,9 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     }
     if (Api.Version != PostboxJobApiVersion || Api.Reserved != 0 ||
         !Api.FnLookupProcess || !Api.FnDerefObject ||
-        !Api.FnCopyVirtualMemory || !Api.FnGetCurrentProcess)
+        !Api.FnCopyVirtualMemory || !Api.FnGetCurrentProcess ||
+        !Api.FnGetProcessId || !Api.FnGetProcessCreateTime ||
+        !Api.FnGetProcessImageFileName)
     {
         PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Cfg, sizeof(Cfg));
@@ -127,12 +133,20 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         return false;
     };
 
+    const auto GetProcessId =
+        reinterpret_cast<PostboxFnGetProcessId>(Api.FnGetProcessId);
+    const auto GetProcessCreateTime =
+        reinterpret_cast<PostboxFnGetProcessCreateTime>(Api.FnGetProcessCreateTime);
+    const auto GetProcessImageFileName =
+        reinterpret_cast<PostboxFnGetProcessImageFileName>(
+            Api.FnGetProcessImageFileName);
+
     void* Current = reinterpret_cast<PostboxFnGetCurrentProcess>(
         Api.FnGetCurrentProcess)();
     if (!Current || !IsObjectKernelPointer((uint64_t) (uintptr_t) Current))
         return FailEarly();
 
-    if (!PostboxJobLayoutOk(Current))
+    if (!PostboxJobLayoutOk(Current, GetProcessId, GetProcessImageFileName))
         return FailEarly();
 
     // The loader already derived the key schedule; copy it to the stack and
@@ -144,6 +158,17 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     memcpy(Keys.ChaChaKey, Cfg.ChaChaKey, sizeof(Keys.ChaChaKey));
     memcpy(Keys.SipKey0, Cfg.SipKey0, sizeof(Keys.SipKey0));
     memcpy(Keys.SipKey1, Cfg.SipKey1, sizeof(Keys.SipKey1));
+
+    // The stack copy of the config is the only live copy now. Keys holds the
+    // schedule and the layout bases are dead after validation, so clear both
+    // contiguous regions before the target lookup and data-copy loop run.
+    constexpr size_t ConfigKeyLayoutBytes =
+        offsetof(PostboxJobConfig, Mac) - offsetof(PostboxJobConfig, ChaChaKey);
+    static_assert(ConfigKeyLayoutBytes ==
+                  sizeof(Cfg.ChaChaKey) + sizeof(Cfg.SipKey0) +
+                  sizeof(Cfg.SipKey1) + sizeof(Cfg.Layout),
+                  "config key/layout region is not contiguous");
+    PostboxWipe(&Cfg.ChaChaKey, ConfigKeyLayoutBytes);
 
     PostboxJobBatch Batch{};
     uint8_t Chunk[PostboxJobChunkBytes] = {};
@@ -177,6 +202,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         print(ERROR("PostboxJob: batch MAC mismatch"));
         return Fail();
     }
+    PostboxWipe(&Cfg.Mac, sizeof(Cfg.Mac));
 
     if (!pb::JobCryptBatch(&Batch, Keys, Cfg.Nonce, false))
         return Fail();
@@ -225,6 +251,11 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         }
     }
 
+    // SipKey0 authenticates only the request ciphertext (batch body and write
+    // regions). The result path uses ChaChaKey and SipKey1, so drop SipKey0
+    // before resolving the target and running jobs.
+    PostboxWipe(Keys.SipKey0, sizeof(Keys.SipKey0));
+
     // Resolve the target once through PsLookupProcessByProcessId. TargetPid == 0
     // uses the current process without a reference; cross-process holds a
     // reference until the batch finishes.
@@ -244,7 +275,7 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         TargetProcess = Found;
         TargetReferenced = true;
 
-        if ((uint64_t) ((const _EPROCESS*) TargetProcess)->CreateTime.QuadPart !=
+        if (static_cast<uint64_t>(GetProcessCreateTime(TargetProcess)) !=
             Cfg.TargetCreateTime)
         {
             print(ERROR("PostboxJob: target create time mismatch"));
@@ -350,13 +381,16 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
     // sealed body with SipKey1, and stored in plaintext for the loader.
     Batch.Reserved = RuntimeJobDoneMagic();
     Batch.ResultMac = 0;
-    if (!pb::JobCryptBatch(&Batch, Keys, Cfg.Nonce, true))
+    const bool BatchSealed = pb::JobCryptBatch(&Batch, Keys, Cfg.Nonce, true);
+    PostboxWipe(Keys.ChaChaKey, sizeof(Keys.ChaChaKey));
+    if (!BatchSealed)
     {
         AllOk = false;
     }
     else
     {
         Batch.ResultMac = pb::JobResultMac(Keys, Batch);
+        PostboxWipe(Keys.SipKey1, sizeof(Keys.SipKey1));
         size_t ResultDone = 0;
         const int32_t ResultStatus = PostboxJobCopy(
             CopyFn, Current, (uint64_t) (uintptr_t) &Batch, Current,

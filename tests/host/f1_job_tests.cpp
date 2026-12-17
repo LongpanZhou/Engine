@@ -98,6 +98,20 @@ static void TestAbi()
     CHECK(offsetof(PostboxJobConfig, Layout) == 0x78);
     CHECK(offsetof(PostboxJobConfig, Mac) == 0x138);
 
+    CHECK(PostboxJobApiVersion == 3);
+    CHECK(sizeof(PostboxJobApi) == 0x40);
+    CHECK(offsetof(PostboxJobApi, FnGetCurrentProcess) == 0x20);
+    CHECK(offsetof(PostboxJobApi, FnGetProcessId) == 0x28);
+    CHECK(offsetof(PostboxJobApi, FnGetProcessCreateTime) == 0x30);
+    CHECK(offsetof(PostboxJobApi, FnGetProcessImageFileName) == 0x38);
+    CHECK(PostboxJobApiOffset == 0x200);
+    CHECK(PostboxJobApcOffset == 0x800);
+    CHECK(PostboxJobApcSize == 0x58);
+    CHECK(PostboxJobStatusOffset == 0x900);
+    CHECK(PostboxJobApiOffset + sizeof(PostboxJobApi) <= PostboxJobApcOffset);
+    CHECK(PostboxJobApcOffset + PostboxJobApcSize <= PostboxJobStatusOffset);
+    CHECK(PostboxJobStatusOffset + sizeof(uint32_t) <= 0x1000);
+
     CHECK(PostboxJobConfigMagic == 0x8F3A27C1);
     CHECK(PostboxJobConfigVersion == 6);
     CHECK(PostboxJobBatchMagic == 0x9B4D62E5);

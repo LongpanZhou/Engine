@@ -1502,6 +1502,10 @@ static void TestOrphanSweepHelpers()
     CHECK(BatchSlotsAvailable(kFloor + 2, 2));
     CHECK(BatchSlotsAvailable(kFloor + 32, 32));
     CHECK(!BatchSlotsAvailable(kFloor + 31, 32));
+    CHECK(BatchSlotsAvailable(kFloor + 256, 256));
+    CHECK(!BatchSlotsAvailable(kFloor + 255, 256));
+    CHECK(BatchSlotsAvailable(kFloor + 511, 511));
+    CHECK(!BatchSlotsAvailable(kFloor + 510, 511));
     CHECK(!BatchSlotsAvailable(0, 1));
 
     // Runtime SystemVaRegions validation: canonical 512GB-aligned base and
