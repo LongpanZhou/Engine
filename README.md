@@ -1,8 +1,14 @@
+### Mapper
+`mapload.exe` (source under `mapload/`) is the single-process user-mode loader for the job-only driver. It checks the HVCI gate, verifies the driver file and its embedded build hash, brings up the signed provider layer (`reader`, `writer`, `oracle`) with a short-lived pre-arm cleanup watcher, resolves the ntoskrnl APIs, maps `Driver.sys` as a `SEC_IMAGE` system-space view, warms and verifies retained pages, and invokes `DriverEntry` through a manually built KAPC on its own thread. Config/API v3 stays in loader stack memory and is passed by user VA to the entry KAPC inside the entry shot; the view's private writable `.data` page holds only the 16-byte entry bootstrap, KAPC slot and status word. `PostboxApcEntry` copies the config/API block to a kernel stack entry block via `MmCopyVirtualMemory` and zeros the loader stack block before `DriverEntry`; normal teardown is a single PASSIVE boot KAPC that unmaps the view and discards the control page.
+
 ### Driver
 Engine-ci is the job-only Windows x64 kernel driver. It is a one-shot manually mapped payload: the loader supplies the job config and API table, invokes DriverEntry through a software KAPC on its own thread, and unmaps the SEC_IMAGE system view after entry returns. The loader prepares the config/API v3 block in loader stack memory and hands its user VA to the entry KAPC inside the entry shot. The view's private writable `.data` page holds only a 16-byte entry bootstrap (two copy thunks), the KAPC slot and the status word; `PostboxApcEntry` wipes the control prefix and KAPC slot, copies the block from the loader stack to a kernel stack entry block via `MmCopyVirtualMemory`, zeroes the loader stack block, and calls `DriverEntry`. The driver refuses normal SCM loading, validates the image layout and job config, copies the config and API table to its own stack and wipes the entry-block copies, runs the sealed job batch inline, and wipes keys and buffers on every return path. It contains no kernel thread, DPC, timer, work item, interrupt hook, device object, registry value, or saved state, and uses no MSR or IDT/GDT instructions.
 
 ### User
-There is no user-mode application in the current job-only profile; the loader handles single-process job batches and provider setup.
+There is no separate user-mode application beyond the `mapload.exe` mapper; the loader handles single-process job batches and provider setup.
+
+### Provider drivers
+The three vendor-signed provider drivers used by the mapper (`reader.sys`, `writer.sys`, `oracle.sys`) were found with [local provider configuration](local provider configuration). Provider `.sys` binaries are not bundled in this repository; place the signed files matching the loader's pinned SHA-256 hashes in `mapload/resources/` or a configured provider lookup path. The loader fails closed on any hash mismatch and uses no self-signed or test-signed driver.
 
 ### Features
 
