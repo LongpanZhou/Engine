@@ -34,6 +34,7 @@ using PostboxFnDerefObject = void (*)(void* Object);
 using PostboxFnCopyVirtualMemory = int32_t (*)(
     void* SourceProcess, uint64_t SourceVa, void* TargetProcess,
     uint64_t TargetVa, size_t Size, uint32_t PreviousMode, size_t* BytesCopied);
+using PostboxFnGetCurrentProcess = void* (*)();
 
 // Copy Size bytes between two process address spaces through MmCopyVirtualMemory.
 // KernelMode avoids user probing so kernel stack chunks and user section/target
@@ -56,22 +57,6 @@ static int32_t PostboxJobCopy(PostboxFnCopyVirtualMemory CopyFn,
     if (Done != Size) return (int32_t) 0xC0000001;
     if (DoneOut) *DoneOut = Done;
     return 0;
-}
-
-// Current EPROCESS without the PsGetCurrentProcess export. 19041 x64: the GS base is the
-// KPCR, KPCR.PrcbData.CurrentThread is at +0x188, KTHREAD.ApcState is at +0x98,
-// and KAPC_STATE.Process is +0x20. These are the same fields the export reads,
-// so an attached thread still reports the attached process.
-static void* PostboxJobCurrentProcess()
-{
-    const uint64_t Kpcr = rdmsr(0xC0000101);
-    if (!IsObjectKernelPointer(Kpcr)) return nullptr;
-
-    void* Thread = *(void* const*) (uintptr_t) (Kpcr + 0x188);
-    if (!IsObjectKernelPointer((uint64_t) (uintptr_t) Thread)) return nullptr;
-
-    void* Process = *(void* const*) ((uintptr_t) Thread + 0x98 + 0x20);
-    return IsObjectKernelPointer((uint64_t) (uintptr_t) Process) ? Process : nullptr;
 }
 
 // EPROCESS layout check for the job-only build. The fields below are the same
@@ -114,7 +99,8 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         return false;
     }
     if (Api.Version != PostboxJobApiVersion || Api.Reserved != 0 ||
-        !Api.FnLookupProcess || !Api.FnDerefObject || !Api.FnCopyVirtualMemory)
+        !Api.FnLookupProcess || !Api.FnDerefObject ||
+        !Api.FnCopyVirtualMemory || !Api.FnGetCurrentProcess)
     {
         PostboxWipe(&Api, sizeof(Api));
         PostboxWipe(&Cfg, sizeof(Cfg));
@@ -141,8 +127,9 @@ bool PostboxRunJobs(const PostboxJobConfig* Config)
         return false;
     };
 
-    void* Current = PostboxJobCurrentProcess();
-    if (!Current)
+    void* Current = reinterpret_cast<PostboxFnGetCurrentProcess>(
+        Api.FnGetCurrentProcess)();
+    if (!Current || !IsObjectKernelPointer((uint64_t) (uintptr_t) Current))
         return FailEarly();
 
     if (!PostboxJobLayoutOk(Current))

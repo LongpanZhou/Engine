@@ -209,7 +209,7 @@ static_assert(offsetof(PostboxJobConfig, Mac) == 0x138, "job config tail offset 
 // PostboxJobConfig struct and before the KAPC slot. The loader fills it with
 // resolved ntoskrnl pointers; the driver copies and wipes it before running.
 constexpr uint32_t PostboxJobApiOffset = 0x200;
-constexpr uint32_t PostboxJobApiVersion = 1;
+constexpr uint32_t PostboxJobApiVersion = 2;
 struct PostboxJobApi
 {
     uint32_t Version;
@@ -217,8 +217,9 @@ struct PostboxJobApi
     uint64_t FnLookupProcess;       // PsLookupProcessByProcessId
     uint64_t FnDerefObject;         // ObfDereferenceObject / ObDereferenceObject
     uint64_t FnCopyVirtualMemory;   // MmCopyVirtualMemory
+    uint64_t FnGetCurrentProcess;   // PsGetCurrentProcess
 };
-static_assert(sizeof(PostboxJobApi) == 0x20, "job API table layout changed");
+static_assert(sizeof(PostboxJobApi) == 0x28, "job API table layout changed");
 
 inline bool PostboxJobConfigValid(const PostboxJobConfig& cfg, uint32_t* error = nullptr)
 {
