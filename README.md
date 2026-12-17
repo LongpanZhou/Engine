@@ -68,41 +68,33 @@ registered in the kernel loaded-module inverted function table.
 
 ## Unfixed detection vectors
 
-Project-level residual detection vectors for the current driver/loader design.
-Status is Partial unless noted; these are not eliminated by the current code.
+The current design still leaves these detection surfaces (grouped summaries with register IDs in parentheses):
 
-| ID | Unfixed vector / residual |
-|---|---|
-| FV-01 | Three signed provider drivers load/unload per clean run through volatile service keys (ImagePath+Type=1); image-load notifications, unload records, and the pre-arm cleanup watcher process remain. Loading `oracle` itself activates a vendor kernel timer/DPC pair, a processor-change callback, a power-state callback, and a vendor system thread. AWE replacement is not adopted. |
-| FV-02 | Provider device opens and IOCTL/PTE-window bursts remain (reader init, writer PTE copies, oracle lock/unlock, shared-PT reset), plus the residue recovery-sweep read burst. |
-| FV-03 | Provider `.sys` files remain on disk; encoded provider filenames, SHA-256 pins, service/device names, IOCTL codes, magic word, and path fallbacks are recoverable from the loader offline or at runtime. |
-| FV-04 | Post-arm hard kill leaves services/keys, loaded provider drivers, the 4 KiB NX config pool block, and the SEC_IMAGE view until next-run adoption/sweep/reboot; the dead run's config pool block is not freed by the next run; the sweep only matches same-image present-page views. |
-| FV-05 | SeLoadDriverPrivilege and SeDebugPrivilege enable/restore token adjustments and LUID names remain observable. |
-| FV-06 | The boot trampoline still uses a transient KUSER_SHARED_DATA supervisor PTE window during setup/teardown; no explicit user-mode TLB invalidation; setup-kill residue remains until next-run scrub/reboot. |
-| FV-08 | The boot window pages are mapped RX/RW briefly during setup/teardown; setup-kill can leave stale boot slots until next-run scrub/reboot. |
-| FV-10 | The orphan SEC_IMAGE system-space view has no KLDR/PsLoadedModuleList entry or DriverObject; it remains discoverable by kernel PTE/PFN/section scanners while armed and after hard kill. |
-| FV-11 | The config page carries layout magic, target, nonce, key schedule, layout, API table (`+0x200`), KAPC (`+0x800`), and status (`+0x900`); derived keys dwell on the driver stack during the batch; the during-entry window remains until the page is wiped and freed. |
-| FV-13 | The KAPC in the loader's own thread points NormalRoutine into the view and is visible in APC/stack state during entry; the timeout-unlink path is not covered by normal live runs. |
-| FV-16 | Static shape retains five CRT `.pdata` entries, the fixed config-magic compare helper, and unregistered `PostboxApcEntry`/`DriverEntry` frames; entry symbols are stripped. |
-| FV-17 | Residual is non-job/debug source only; the release job entry performs no driver-side ntoskrnl scan. |
-| FV-18 | Driver EPROCESS/KPROCESS fields and loader KAPC KTHREAD/ApcState offsets are build-specific to Windows 10 19041/19045 with runtime guards only. |
-| FV-21 | While armed, the RW/NX `.data` page becomes dirty with compiler-rt metadata and register/stack spills (no PTE-base cache globals); hard kill leaves the view pages. |
-| FV-23 | Debug/legacy source paths (Process/Scan/Mem verifiers) remain in source; the release binary still contains only job code after LTO/GC. |
-| FV-25 | Standard ChaCha20/SipHash-2-4 code shapes and fixed masked protocol constants remain as static fingerprints. |
-| FV-28 | Single-process job path is fixed; residual is legacy controller source/docs only. |
-| FV-32 | Job-only validation order is fixed; residual is non-job development build ordering only. |
-| FV-35 | Static bulk remains: loader 154,112 bytes with code-byte noise and runtime-decoded high-signal strings; Driver 12,288 bytes. |
-| FV-41 | Same orphan system-view exposure as FV-10: file/section provenance, incomplete orphan coverage without residue, and provider telemetry remain; hard-kill leaves the view until a same-image sweep. |
-| FV-42 | Open: the view is not in the loaded-module inverted function table; standard stack walkers see truncated/leaf-fallback traces during entry; raw RIP/stack still exposes the view while armed; no stack spoofing or safe public table registration is used. |
-| FV-43 | Residue recovery still reads about 1,905 table + 256 content pages (batched into far fewer writer IOCTLs) and consumes about 2,161 one-shot PTE-window slots. |
-| FV-47 | PTE-window reads consume monotonic window slots with per-page set/clear operations; no slot reuse; single-page read/wipe floor remains. |
-| FV-39 | Accepted / not fixable: OS-owned telemetry (process creation, image-load notifications, registry auditing, Prefetch/Amcache/ShimCache/BAM/SRUM, ETW, CodeIntegrity logs). |
-| FV-44 | Accepted: named notification event `\BaseNamedObjects\MpJobSingleInstanceLock` is observable while a loader runs. |
-| FV-45 | Accepted: zero DOS stub/Rich header, unsigned binaries, missing VERSIONINFO/loader import table, Driver four named sections and five CRT `.pdata` entries. |
+### Provider lifecycle, registry, and loader files
+- Each clean run loads and unloads three signed provider drivers through volatile service keys (`ImagePath` + `Type=1`), leaving registry callback/auditing telemetry, image-load/unload notifications, device opens, and IOCTL/PTE-window bursts. A short-lived pre-arm cleanup watcher process is also created (FV-01/02/05).
+- Loading `oracle` itself activates vendor-internal kernel timer/DPC objects, a processor-change callback, a power-state callback, and a vendor system thread on standard Windows 10/11. The loader's HELLO/LOCK/UNLOCK IOCTLs add no more interrupt objects and do not invoke VMX/SVM/CR4/SIDT/MSR helpers, but these vendor load-time artifacts remain while oracle is loaded (FV-01).
+- Provider `.sys` files remain on disk, and the loader contains recoverable encoded names, SHA-256 pins, service/device names, IOCTL codes, magic constants, and fallback paths. Encoded metadata and code-byte noise still add static bulk (FV-03/35).
+- After the pre-arm watcher is disarmed, a hard kill leaves provider services/keys, loaded drivers, the 4 KiB NX config pool block, and the SEC_IMAGE view until next-run adoption/sweep/reboot; the dead run's config pool block is not freed by the next run. The recovery sweep only matches same-image present-page views (FV-04/10/41).
 
-Additional validation gap: the lab guest has no active EDR/detector, so the live
-detector-baseline matrix is unvalidated. Provider/service lifecycle policy and
-history-rewrite decisions remain open.
+### Armed driver window and memory
+- The driver image is an orphan SEC_IMAGE system-space view with no KLDR/PsLoadedModuleList entry or DriverObject. While armed, kernel PTE/PFN/section scanners and high-IRQL/NMI/hypervisor memory samplers can inspect its executable pages, headers, and file/section provenance (FV-10/41).
+- Standard kernel stack walkers see truncated/leaf-fallback traces because the view is not in the loaded-module inverted function table; raw RIP and return addresses still expose the view while armed. No stack spoofing or fake unwind/KLDR registration is used (FV-42, open; FV-16).
+- The KAPC lives in the loader thread's APC/stack state during entry and points NormalRoutine into the view; the timeout-unlink path is not exercised by normal runs. Loader KAPC walking and driver EPROCESS fields still depend on 19041/19045 offsets with runtime guards (FV-13/18).
+- The config page holds key schedule/layout/API table/KAPC/status; derived keys dwell on the driver stack during the batch until stack/page wipes complete. While armed, `.data` becomes dirty with compiler-rt metadata and spills; hard kill leaves view pages (FV-11/21).
+- Crypto/protocol constants are masked, but standard ChaCha20/SipHash code shapes and fixed masked constants remain recognizable (FV-25).
+
+### Boot window and PTE-window floor
+- Setup/teardown still map the transient boot trampoline into the KUSER_SHARED_DATA supervisor PTE window; there is no explicit user-mode TLB invalidation, and a setup-time kill can leave stale boot slots until next-run scrub/reboot (FV-06/08).
+- PTE-window reads consume monotonic window slots with per-page set/clear operations and no slot reuse; the recovery sweep still reads about 1,905 table + 256 content pages (batched into far fewer writer IOCTLs) and consumes about 2,161 one-shot slots (FV-43/47).
+
+### Accepted / not fixable
+- OS-owned telemetry (process creation, image-load notifications, registry auditing, Prefetch/Amcache/ShimCache/BAM/SRUM, ETW, CodeIntegrity logs) remains outside loader control (FV-39).
+- The single-instance named event `\BaseNamedObjects\MpJobSingleInstanceLock` is observable while a loader runs (FV-44).
+- PE scrub anomalies remain deliberate tradeoffs: zero DOS stub/Rich header, unsigned binaries, missing VERSIONINFO/loader import table, Driver four named sections, and five CRT `.pdata` entries (FV-45).
+
+Rows that remain Partial only because of non-job/debug source paths or host-build legacy include FV-17, FV-23, FV-28, and FV-32; the release job path itself is fixed for those.
+
+Validation gap: the lab guest has no active EDR/detector, so the live detector-baseline matrix is unvalidated. Provider/service lifecycle policy and history-rewrite decisions remain open.
 
 ## Tests
 
