@@ -1,6 +1,5 @@
 ### Driver
 At some point in the future, once getting into more "Advanced" stuff this will not be maintained...
-For MSVC implementation, you can checkout this [branch](https://github.com/local/KernelDriver/tree/MSVC).
 
 The job-only driver is a one-shot manually mapped Windows x64 kernel payload. The loader supplies the job config and API table, invokes DriverEntry through a software KAPC on its own thread, and unmaps the SEC_IMAGE system view after entry returns. It refuses normal SCM loading, validates the image layout and job config, runs the sealed job batch inline, and wipes keys and buffers on every return path. It contains no kernel thread, DPC, timer, work item, interrupt hook, device object, registry value, or saved state, and uses no MSR or IDT/GDT instructions.
 
