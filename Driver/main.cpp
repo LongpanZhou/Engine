@@ -29,9 +29,9 @@ using namespace intrin;
 
 // Writable image page anchor. The loader places the entry bootstrap, KAPC
 // slot, and status word in this page after the view warm write makes it a
-// private copy; the config/API block stays in the loader staging buffer and is
-// copied in at entry. DriverEntry reaches the copy through RegistryPath, not
-// this byte.
+// private copy; the config/API block stays in loader memory and is copied into
+// the loader staging buffer inside the entry shot. DriverEntry reaches the
+// copied block through RegistryPath, not this byte.
 extern "C" __attribute__((used, retain)) volatile uint32_t PostboxViewData = 1;
 
 // Compiler-generated bulk copies and zero-initialization call these symbols.

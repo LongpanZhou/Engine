@@ -13,11 +13,11 @@
 // ciphertext body is authenticated with SipKey1 and stored in the plaintext
 // ResultMac trailer. Per-job data regions carry streaming SipHash MACs in each
 // record's Reserved field (SipKey0 write, SipKey1 read). The entry staging
-// block holds only the loader-derived key schedule (never the master):
-// PostboxApcEntry copies it from the loader's user buffer into a kernel stack
-// block and zeroes the user buffer before DriverEntry runs, the view page
-// never carries it, and the stack copy is wiped on every return path
-// (PostboxJobCrypto.h).
+// block holds the loader-derived key schedule and API table (never the
+// master): PostboxApcEntry copies it from the loader's user staging buffer
+// into a kernel stack block and zeroes the user buffer before DriverEntry runs,
+// the view page never carries it, and the stack copy is wiped on every return
+// path (PostboxJobCrypto.h).
 //
 // TargetPid == 0 means the current (loader) process. Cross-process batches
 // resolve the target through the loader-supplied PsLookupProcessByProcessId
@@ -31,7 +31,7 @@
 // size, so the byte offset stays block-aligned across chunks.
 constexpr uint32_t PostboxJobChunkBytes = 0x400;
 
-// Kernel API thunk table resolved and supplied by the loader in the config page.
+// Kernel API thunk table resolved and supplied by the loader in the entry block.
 using PostboxFnLookupProcess = int32_t (*)(void* ProcessId, void** Process);
 using PostboxFnDerefObject = void (*)(void* Object);
 using PostboxFnCopyVirtualMemory = int32_t (*)(

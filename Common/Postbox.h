@@ -7,12 +7,12 @@
 
 // Job-only ABI shared by the loader and the one-shot driver entry.
 
-// The mapped image is headerless and .pdata/.reloc are zeroed, so the driver
-// cannot parse its own PE section table at runtime. The loader builds this
-// compact layout from the file and passes it in the job config. The driver
-// verifies that the loader applied it to the image PTE block before the jobs
-// run: .text RX, writable sections RW/NX, everything else (header, .rdata,
-// .pdata, .reloc, pool padding) R/NX.
+// The mapped image is a SEC_IMAGE system view with its PE header and retained
+// sections, but the driver does not parse its own section table at runtime.
+// The loader builds this compact layout from the file and passes it in the job
+// config. The driver verifies that the image section applied it before the jobs
+// run: .text RX, writable sections RW/NX, header and read-only sections R/NX,
+// discardable sections omitted.
 constexpr uint32_t PostboxLayoutMagic = 0x3C9A6F52;   // non-ASCII layout tag
 constexpr uint32_t PostboxLayoutVersion = 2;
 constexpr uint32_t PostboxMaxSections = 8;
@@ -38,9 +38,9 @@ struct PostboxImageLayout
     uint32_t Version;               // PostboxLayoutVersion
     uint32_t ImageSize;             // SizeOfImage
     uint32_t SectionCount;          // header entry + PE sections, <= PostboxMaxSections
-    uint64_t RawBase;               // pool allocation base (may precede ImageBase)
+    uint64_t RawBase;               // mapped view base (may precede ImageBase)
     uint64_t ImageBase;             // aligned mapped image base
-    uint64_t AllocSize;             // page-rounded pool allocation size
+    uint64_t AllocSize;             // page-rounded mapped view size
     uint64_t NtoskrnlBase;          // loader-resolved ntoskrnl image base
     uint64_t PteBase;               // loader-resolved PTE_BASE self-map base
     uint64_t PfnPteAddressBase;     // loader-resolved PfnDatabase PteAddress column
@@ -78,8 +78,8 @@ inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
 // ---------------------------------------------------------------------------
 // Job-only batch ABI.
 //
-// One map, one entry, N jobs, one teardown. The single-process loader owns an
-// unnamed pagefile-backed section containing a PostboxJobBatch plus the job
+// One map, one entry, N jobs, one teardown. The single-process loader owns a
+// private RW staging buffer containing a sealed PostboxJobBatch plus the job
 // data. The driver runs inline in the loader's own thread, copies the sealed
 // batch to its stack, opens it, executes each job with the in-house CR3 copy,
 // writes the sealed result records back, and returns. No timer, DPC, work
