@@ -55,10 +55,8 @@ static void* g_HostPsLoadedModuleList = nullptr;
 extern "C" void** __imp_PsInitialSystemProcess = &g_HostPsInitialSystemProcess;
 extern "C" void** __imp_PsLoadedModuleList = &g_HostPsLoadedModuleList;
 
-// Unity order continues like main.cpp: Strings.h (encoded names/patterns) and
-// Locate.cpp (ScanModuleImage) sits after Scan.cpp.
-#include "../../Driver/Strings.h"
-#include "../../Driver/Locate.cpp"
+// Unity order continues like main.cpp: Lib/pure.h sits after the Scan.cpp
+// helpers it is tested alongside.
 #include "../../Driver/Lib/pure.h"
 
 // ---------------------------------------------------------------------------
@@ -206,8 +204,7 @@ static void TestPatternToBytes()
     CHECK(static_cast<unsigned char>(p4.Bytes[0]) == 0xFF);
     CHECK(!p4.Valid);                              // '?' is not a hex nibble
 
-    // invalid hex and a short token must set Valid=false, and the
-    // ScanModuleImage runtime guard must reject them.
+    // invalid hex and a short token must set Valid=false.
     auto bad = PatternToBytes("GG");
     CHECK(!bad.Valid);
     auto shortToken = PatternToBytes("A");
@@ -310,8 +307,8 @@ static void TestSignatureLiteral3FQuirk()
 {
     // DOCUMENTED QUIRK: the wildcard sentinel is the byte value '?' (0x3F), so
     // a signature that wants to match a *literal* 0x3F byte is treated as a
-    // wildcard by Matches() (Scan.cpp:106-111). No current Strings.h signature
-    // contains 0x3F; this test pins the behavior for future pattern authors.
+    // wildcard by Matches() (Scan.cpp). This test pins the behavior for
+    // future pattern authors.
     const unsigned char buf[] = {0x00, 0x3F};
     const void* Start = buf;
     const void* End = buf + sizeof(buf);
@@ -349,13 +346,13 @@ static void TestStringHelpers()
 }
 
 // ===========================================================================
-// 3. Scan.cpp exports + Locate.cpp (ScanModuleImage)
+// 3. Scan.cpp exports + section scan
 // ===========================================================================
 
 // A minimal PE32+ image in MAPPED layout (RVA == buffer offset), which is what
-// FindFuncExports/SectionScan/ScanModuleImage expect: export directory at RVA
-// 0x1000 (Foo -> RVA 0x1100, Bar -> RVA 0x1200), PAGE section at 0x1800.
-// Signature bytes live at PAGE RVA 0x1810 and .text RVA 0x11F0.
+// FindFuncExports/SectionScan expect: export directory at RVA 0x1000
+// (Foo -> RVA 0x1100, Bar -> RVA 0x1200), PAGE section at 0x1800. Signature
+// bytes live at PAGE RVA 0x1810.
 static std::vector<uint8_t> BuildDriverPe()
 {
     std::vector<uint8_t> f(0x2000, 0);
@@ -413,8 +410,6 @@ static std::vector<uint8_t> BuildDriverPe()
 
     const uint8_t pageSig[] = {0xDE, 0xAD, 0xBE, 0xEF};
     memcpy(f.data() + 0x1810, pageSig, 4);     // PAGE RVA 0x1810
-    const uint8_t textSig[] = {0xCA, 0xFE, 0xBA, 0xBE};
-    memcpy(f.data() + 0x11F0, textSig, 4);     // .text RVA 0x11F0
 
     return f;
 }
@@ -445,7 +440,7 @@ static void TestFindFuncExports()
     CHECK(none[0] == nullptr);
 }
 
-static void TestSectionScanAndModuleScan()
+static void TestSectionScan()
 {
     auto image = BuildDriverPe();
     const uintptr_t Base = reinterpret_cast<uintptr_t>(image.data());
@@ -453,16 +448,10 @@ static void TestSectionScanAndModuleScan()
     auto pageSig = PatternToBytes("DE AD BE EF");
     CHECK(AddrOf(SectionScan(image.data(), "PAGE", pageSig.data(), pageSig.Length))
           == Base + 0x1810);
-    CHECK(AddrOf(ScanModuleImage(image.data(), pageSig)) == Base + 0x1810);
 
-    // signature only in .text: PAGE misses, .text fallback hits
-    auto textSig = PatternToBytes("CA FE BA BE");
-    CHECK(AddrOf(ScanModuleImage(image.data(), textSig)) == Base + 0x11F0);
-
-    // missing section -> nullptr; null base -> nullptr
+    // missing section -> nullptr
     auto missing = PatternToBytes("11 22 33 44");
     CHECK(SectionScan(image.data(), "NOPE", missing.data(), missing.Length) == nullptr);
-    CHECK(ScanModuleImage(nullptr, pageSig) == nullptr);
 
     // VirtualSize == 0 gives an empty scan range, so even a present section
     // cannot match (SectionScan uses Misc.VirtualSize, not SizeOfRawData)
@@ -472,34 +461,6 @@ static void TestSectionScanAndModuleScan()
             emptySection.data() + 0x40)->OptionalHeader) + sizeof(_IMAGE_OPTIONAL_HEADER64));
     sec[1].Misc.VirtualSize = 0;
     CHECK(SectionScan(emptySection.data(), "PAGE", pageSig.data(), pageSig.Length) == nullptr);
-}
-
-template<size_t N>
-static void CheckStringsPattern(const Pattern<N>& Encoded)
-{
-    const Pattern<N> P = Decode(Encoded);
-    CHECK(P.Length > 0 && P.Length <= 64);
-    CHECK(P.Valid);
-
-    // The '?' byte is the wildcard sentinel, so a literal 0x3F byte cannot be
-    // expressed: any 0x3F in the decoded bytes must be a '?' wildcard position.
-    for (size_t i = 0; i < P.Length; ++i)
-        if (P.Bytes[i] != '?')
-            CHECK(static_cast<unsigned char>(P.Bytes[i]) != 0x3F);
-}
-
-static void TestStringsHeader()
-{
-    // Decoded names must equal the plaintext the driver searches for.
-    CHECK(strcmp(Decode(PageSectionName).data(), "PAGE") == 0);
-    CHECK(strcmp(Decode(TextSectionName).data(), ".text") == 0);
-
-    // Pinned lengths: a wrong token count changes what the scanner matches.
-    CHECK(PteBaseSignature.Length == 13);
-    CHECK(PfnPteAddressSignature.Length == 18);
-
-    CheckStringsPattern(PteBaseSignature);
-    CheckStringsPattern(PfnPteAddressSignature);
 }
 
 // ===========================================================================
@@ -548,8 +509,7 @@ static void RunDriverUnitTests()
     TestSignatureLiteral3FQuirk();
     TestStringHelpers();
     TestFindFuncExports();
-    TestSectionScanAndModuleScan();
-    TestStringsHeader();
+    TestSectionScan();
 
     TestWideEqualsIgnoreCase();
     TestIsObjectKernelPointer();

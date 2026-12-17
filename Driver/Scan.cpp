@@ -60,8 +60,8 @@ struct Pattern
     const char *data() const { return Bytes.data(); }
 };
 
-// Compile-time check used by Strings.h: a pattern with an invalid hex token must
-// fail the build instead of silently becoming a 0xFF byte at scan time.
+// Compile-time check for encoded pattern tables: a pattern with an invalid hex
+// token must fail the build instead of silently becoming a 0xFF byte at scan time.
 template<size_t N>
 constexpr bool PatternIsValid(const Pattern<N> &P) { return P.Valid; }
 
@@ -137,8 +137,8 @@ static bool Matches(const char *Current, const char *Signature, size_t size)
     return true;
 }
 
-// Signature scan over a range. This is intentionally quiet: ScanModuleImage tries .text and then
-// .PAGE and logs one result after all section attempts are done
+// Signature scan over a range. Intentionally quiet: callers decide whether a
+// miss is worth logging.
 address SignatureScan(const void *StartAddress, const void *EndAddress, const char *Signature,
                       size_t Size)
 {
@@ -199,7 +199,7 @@ address SectionScan(address BaseAddress, const char *SectionName, const char *Si
         }
     }
 
-    // Section not found: there is nothing to scan; ScanModuleImage falls back to the next section
+    // Section not found: there is nothing to scan.
     if (!sectionStart)
         return nullptr;
 

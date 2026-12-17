@@ -36,8 +36,7 @@ code is the product source, not a copy.
 | `Scan.cpp` - `PatternToBytes` | hex pairs, single `?` wildcard token, space handling, empty signature, mixed-case nibbles, the `"0?"` low-nibble quirk, `Pattern<N>` Encode/Decode round trip |
 | `Scan.cpp` - `SignatureScan` | leftmost-match semantics, `?` sentinel coverage, all-wildcard first-position, first-byte reject path, no-match, range-shorter-than-signature guard, exact-size range, reversed range, null end/signature, empty signature |
 | `Scan.cpp` - `FindFuncExports` / `FindFuncExportsBatch` | export-table walk on a mapped-layout mini PE: name -> RVA resolution for two names, missing name -> null slot, no export directory -> null, batch fill/order |
-| `Scan.cpp` - `SectionScan`; `Locate.cpp` - `ScanModuleImage` | .text-first then PAGE fallback on a mapped-layout mini PE, missing section, null base |
-| `Strings.h` - encoded names + pattern table | decoded names equal the plaintext (`PAGE`, `.text`); pinned pattern lengths (PteBase 13, PfnPteAddress 18); every pattern nonzero/<=64 and free of a literal `0x3F` (the wildcard sentinel) |
+| `Scan.cpp` - `SectionScan` | PAGE section hit on a mapped-layout mini PE, missing section, VirtualSize 0 empty range |
 | `Lib/pure.h` - `WideEqualsIgnoreCase` | case-folded match (`Ci.dll` vs `ci.DLL`), B must end exactly at Count, A must not end early, empty strings |
 | `Lib/pure.h` - `IsObjectKernelPointer` | `0xFFFF800000000000` floor accepted, `0xFFFF7FFF...`/user VA/0 rejected |
 | `Scan.cpp` - string helpers | `StringLength`, `StringEquals` (case-sensitive + prefix cases), `BytesEqual` (null/0), `WideStringLength`, `WideStringEquals` (byte compare + prefix cases) |
@@ -52,9 +51,8 @@ code is the product source, not a copy.
 - `SignatureScan` takes the **decoded** signature bytes (`PatternToBytes`
   output), not the textual pattern string.
 - A literal `0x3F` byte in a decoded signature is treated as a wildcard,
-  because `'?'` (0x3F) is the wildcard sentinel. No current `Strings.h`
-  signature contains 0x3F; the test pins the behavior for future pattern
-  authors.
+  because `'?'` (0x3F) is the wildcard sentinel. The test pins the behavior
+  for future pattern authors.
 
 ### `mapload_tests.cpp` - mapload mapper + controller fragments
 
