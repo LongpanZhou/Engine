@@ -5,6 +5,15 @@
 // This tree is job-only: one map, one entry, N jobs, one teardown. There is no
 // persistent channel, mailbox, timer, DPC, work item, worker thread, state page,
 // reaper, or inline poll loop.
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define PB_USED
+#define PB_NOINLINE __declspec(noinline)
+#else
+#define PB_USED __attribute__((used, retain))
+#define PB_NOINLINE __attribute__((noinline, used))
+#endif
+
 #include "Lib/structs.h"   // kernel struct layouts and the vendor's arch types (address, cr3, ...)
 #include "Lib/utils.h"     // print() and the INFO/OK/WARN/ERROR macros
 #include "Lib/pure.h"      // host-testable helpers: WideEqualsIgnoreCase, IsObjectKernelPointer
@@ -32,7 +41,7 @@ using namespace intrin;
 // private copy; the config/API block stays in loader memory and its user VA is
 // handed to the entry KAPC inside the entry shot. DriverEntry reaches the
 // copied kernel stack block through RegistryPath, not this byte.
-extern "C" __attribute__((used, retain)) volatile uint32_t PostboxViewData = 1;
+extern "C" PB_USED volatile uint32_t PostboxViewData = 1;
 
 // Compiler-generated bulk copies and zero-initialization call these symbols.
 // Defining them in the driver keeps the linker from extracting the WDK kernel
@@ -40,25 +49,33 @@ extern "C" __attribute__((used, retain)) volatile uint32_t PostboxViewData = 1;
 // unwind metadata in .pdata and a CPU-feature dispatcher that writes
 // __isa_info in .data. The job-only driver never emits a memmove call, so only
 // memcpy and memset are defined here. The Windows x64 ABI keeps DF clear; the
-// inline asm keeps these routines opaque to loop-idiom recognition so they
-// cannot call themselves.
-extern "C" __attribute__((noinline, used)) void* memcpy(void* Dst, const void* Src, size_t Size)
+// inline asm / string intrinsics keep these routines opaque to loop-idiom
+// recognition so they cannot call themselves.
+extern "C" PB_NOINLINE void* memcpy(void* Dst, const void* Src, size_t Size)
 {
     void* const Out = Dst;
+#if defined(_MSC_VER)
+    __movsb(static_cast<unsigned char*>(Dst), static_cast<const unsigned char*>(Src), Size);
+#else
     __asm__ volatile("rep movsb" : "+D"(Dst), "+S"(Src), "+c"(Size) : : "memory");
+#endif
     return Out;
 }
 
-extern "C" __attribute__((noinline, used)) void* memset(void* Dst, int Value, size_t Size)
+extern "C" PB_NOINLINE void* memset(void* Dst, int Value, size_t Size)
 {
     void* const Out = Dst;
+#if defined(_MSC_VER)
+    __stosb(static_cast<unsigned char*>(Dst), static_cast<unsigned char>(Value), Size);
+#else
     __asm__ volatile("rep stosb" : "+D"(Dst), "+c"(Size) : "a"(Value) : "memory");
+#endif
     return Out;
 }
 
 // The job-only driver has no dynamic initializers, so DriverEntry is linked
 // directly as the image entry point (no vendor ctor-walk _start wrapper).
-win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING* RegistryPath)
+extern "C" win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING* RegistryPath)
 {
     print(INFO("DriverEntry: start, DriverObject %p"), (void *) DriverObject);
 
@@ -146,7 +163,7 @@ win::ntstatus DriverEntry(win::DRIVER_OBJECT* DriverObject, win::UNICODE_STRING*
 // thread, event, wait, or handle is created. The build map supplies this
 // routine's RVA to the loader, so the image carries no export directory or
 // name.
-extern "C" __attribute__((used, retain)) void PostboxApcEntry(
+extern "C" PB_USED void PostboxApcEntry(
     void* NormalContext, void* SystemArgument1, void* SystemArgument2)
 {
     auto* Control = reinterpret_cast<uint8_t*>(NormalContext);

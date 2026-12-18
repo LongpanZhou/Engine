@@ -1,5 +1,31 @@
 #include "MemCache.h"
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+// MSVC lacks GCC atomic builtins. These debug-only helpers access single
+// aligned 64-bit words; volatile accesses and the interlocked compare-exchange
+// keep the same ordering contract as the GNU builtins.
+#define __ATOMIC_SEQ_CST 0
+static inline uint64_t __atomic_load_n(const uint64_t* Ptr, int)
+{
+    return *static_cast<const volatile uint64_t*>(Ptr);
+}
+static inline void __atomic_store_n(uint64_t* Ptr, uint64_t Value, int)
+{
+    *static_cast<volatile uint64_t*>(Ptr) = Value;
+}
+static inline bool __atomic_compare_exchange_n(uint64_t* Ptr, uint64_t* Expected,
+                                                uint64_t Desired, bool, int, int)
+{
+    const uint64_t Old = static_cast<uint64_t>(_InterlockedCompareExchange64(
+        reinterpret_cast<volatile __int64*>(Ptr), static_cast<__int64>(Desired),
+        static_cast<__int64>(*Expected)));
+    if (Old == *Expected) return true;
+    *Expected = Old;
+    return false;
+}
+#endif
+
 enum pagesize : uint32_t
 {
     Page_4KB,

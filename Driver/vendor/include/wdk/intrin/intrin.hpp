@@ -2,6 +2,21 @@
 #define WDK_INTRINSICS_HPP
 #include "../arch/arch.hpp"
 #include "../utils.hpp"
+#if defined(_MSC_VER)
+#include <intrin.h>
+
+// MSVC has no GNU inline asm. Provide the operations the MSVC driver build
+// reaches through this namespace with the equivalent compiler intrinsics.
+namespace intrin {
+    ALWAYS_INLINE void invlpg(const arch::address address) {
+        __invlpg(reinterpret_cast<void*>(static_cast<std::uintptr_t>(address)));
+    }
+
+    ALWAYS_INLINE arch::cr3 read_cr3() {
+        return arch::cr3(__readcr3());
+    }
+} // namespace intrin
+#else
 #include "amd.hpp"
 #include "intel.hpp"
 
@@ -361,4 +376,5 @@ namespace intrin {
         return value;
     }
 } // namespace intrin
+#endif
 #endif // WDK_INTRINSICS_HPP

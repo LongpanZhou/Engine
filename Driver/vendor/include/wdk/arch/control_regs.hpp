@@ -20,13 +20,13 @@ namespace arch {
         std::uint64_t cache_disable       : 1 {};
         std::uint64_t paging              : 1 {};
         std::uint64_t reserved4           : 32 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     struct cr2 {
         MAKE_SCALAR_CONVERTIBLE(cr2, std::uint64_t)
 
         std::uint64_t page_fault_linear_address{};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(cr2) == sizeof(std::uint64_t), "arch::cr2 size is incorrect");
 
@@ -39,7 +39,7 @@ namespace arch {
         std::uint64_t reserved2         : 7 {};
         std::uint64_t pml4_frame_number : 40 {};
         std::uint64_t reserved3         : 12 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(cr3) == sizeof(std::uint64_t), "arch::cr3 size is incorrect");
 
@@ -72,7 +72,7 @@ namespace arch {
         std::uint64_t control_flow_enforcement           : 1 {};
         std::uint64_t ia32_protection_key_for_supervisor : 1 {};
         std::uint64_t reserved3                          : 39 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(cr4) == sizeof(std::uint64_t), "arch::cr4 size is incorrect");
 
@@ -81,7 +81,7 @@ namespace arch {
 
         std::uint64_t task_priority : 4 {};
         std::uint64_t reserved      : 60 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(cr8) == sizeof(std::uint64_t), "arch::cr8 size is incorrect");
 
@@ -108,7 +108,7 @@ namespace arch {
         std::uint64_t ia32_restricted_transactional_memory : 1 {};
         std::uint64_t reserved3                            : 15 {};
         std::uint64_t reserved4                            : 32 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(dr6) == sizeof(std::uint64_t), "arch::dr6 size is incorrect");
 
@@ -139,7 +139,7 @@ namespace arch {
         bp_type bp3_type                                   : 2 {};
         std::uint64_t bp3_length                           : 2 {};
         std::uint64_t reserved4                            : 32 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(dr7) == sizeof(std::uint64_t), "arch::dr7 size is incorrect");
 } // namespace arch

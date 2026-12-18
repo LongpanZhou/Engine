@@ -36,12 +36,13 @@
 namespace pb
 {
 
-// Non-ASCII domain tags; a scanner must not find a plaintext "JOB1" signature.
-constexpr uint32_t kJobBatchRequestDomain = 0x93B7C4E1u;
-constexpr uint32_t kJobBatchResultDomain  = 0x86A2D75Fu;
-constexpr uint32_t kJobDataDomainBase     = 0xC5E30000u;
+// Build-keyed non-ASCII domain tags; a scanner must not find a plaintext
+// "JOB1" signature or a fixed protocol constant across builds.
+constexpr uint32_t kJobBatchRequestDomain = PostboxProtocolTag32(0x93B7C4E1u, 0x05u);
+constexpr uint32_t kJobBatchResultDomain  = PostboxProtocolTag32(0x86A2D75Fu, 0x06u);
+constexpr uint32_t kJobDataDomainBase     = PostboxProtocolTag32(0xC5E30000u, 0x07u);
 
-constexpr uint32_t kDomainMask32 = 0x6C8E9CF5u;
+constexpr uint32_t kDomainMask32 = PostboxProtocolTag32(0x6C8E9CF5u, 0x13u);
 inline uint32_t JobBatchRequestDomain()
 { return MaskedTag32(kJobBatchRequestDomain ^ kDomainMask32, kDomainMask32); }
 inline uint32_t JobBatchResultDomain()

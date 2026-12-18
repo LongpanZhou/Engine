@@ -95,9 +95,9 @@ builds compile both the calls and the functions out.
 | `VerifyProcessEnumeration` (`Process.cpp`) | DriverEntry step 0.8 | `EnumerateEProcess(L"System", 4) == PsInitialSystemProcess`; `EnumerateKProcess(L"ntoskrnl.exe") == GetNtoskrnl()`; a missing process returns null; the System PEB walk returns null |
 | `VerifyFindFuncExports` (`Scan.cpp`) | DriverEntry step 0.9 | the real ntoskrnl export walk returns the same addresses as the `__imp_PsInitialSystemProcess`/`__imp_PsLoadedModuleList` slots; a missing name returns null; the batch fills the same results |
 
-The DEBUG variant is built with `-DDEBUG_BUILD=ON` (Ninja + clang64,
-`CMAKE_BUILD_TYPE=Debug`); the release build is unchanged. These checks run only
-inside the mapped driver and are not part of `run-unit-tests.ps1`.
+The DEBUG variant is built with `-DDEBUG_BUILD=ON` (Ninja + MSVC `cl.exe`,
+`link.exe` with `ntoskrnl.lib`; the release build is unchanged). These checks
+run only inside the mapped driver and are not part of `run-unit-tests.ps1`.
 
 ## Product bugs / findings surfaced by the tests and the review
 

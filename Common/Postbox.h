@@ -5,6 +5,30 @@
 // POSTBOX_BUILD_HASH is supplied by the loader build. It is the 64-bit FNV-1a
 // hash of the driver file; the loader embeds only this value.
 
+// Protocol tags, domain constants, and masks derive from POSTBOX_PROTOCOL_KEY.
+// The loader and driver builds receive the same per-tree key, so wire values
+// stay paired while the encoded immediates and masks rotate per build. A zero
+// key (host tests and direct source builds) leaves the base constants unchanged.
+#ifndef POSTBOX_PROTOCOL_KEY
+#define POSTBOX_PROTOCOL_KEY 0u
+#endif
+constexpr uint32_t PostboxProtocolKey32(uint32_t Domain)
+{
+    const uint32_t Mixed = static_cast<uint32_t>(POSTBOX_PROTOCOL_KEY) * 0x9E3779B1u;
+    const uint32_t Base = Mixed ^ (Mixed >> 16);
+    return Base == 0 ? 0u : Base ^ (Domain * 0x85EBCA6Bu);
+}
+constexpr uint64_t PostboxProtocolKey64(uint32_t Domain)
+{
+    const uint64_t Low = PostboxProtocolKey32(Domain);
+    const uint64_t High = PostboxProtocolKey32(Domain ^ 0xA5A5A5A5u);
+    return (High << 32) | Low;
+}
+constexpr uint32_t PostboxProtocolTag32(uint32_t Base, uint32_t Domain)
+{ return Base ^ PostboxProtocolKey32(Domain); }
+constexpr uint64_t PostboxProtocolTag64(uint64_t Base, uint32_t Domain)
+{ return Base ^ PostboxProtocolKey64(Domain); }
+
 // Job-only ABI shared by the loader and the one-shot driver entry.
 
 // The mapped image is a SEC_IMAGE system view with its PE header and retained
@@ -13,7 +37,7 @@
 // config. The driver verifies that the image section applied it before the jobs
 // run: .text RX, writable sections RW/NX, header and read-only sections R/NX,
 // discardable sections omitted.
-constexpr uint32_t PostboxLayoutMagic = 0x3C9A6F52;   // non-ASCII layout tag
+constexpr uint32_t PostboxLayoutMagic = PostboxProtocolTag32(0x3C9A6F52u, 0x01u);   // non-ASCII layout tag
 constexpr uint32_t PostboxLayoutVersion = 2;
 constexpr uint32_t PostboxMaxSections = 8;
 
@@ -97,21 +121,21 @@ inline bool PostboxKeyNonZero(const uint8_t* Key, size_t Size)
 // never carries keys, plaintext target VAs, sizes, or data.
 // ---------------------------------------------------------------------------
 
-// Non-ASCII tags: the job config/batch must not add a plaintext "PBJ1"/"BJB1"
-// signature to the image or the section.
+// Build-keyed non-ASCII tags: the job config, batch, and done markers derive
+// from POSTBOX_PROTOCOL_KEY so no fixed protocol constant appears in the image
+// or the section.
 // PostboxJobBatch is version 4: the sealed body is PostboxJobBatchBodySize
 // bytes ending at ResultMac; ResultMac is a plaintext trailer in a result and
 // must be zero in a request.
-constexpr uint32_t PostboxJobConfigMagic = 0x8F3A27C1;
+constexpr uint32_t PostboxJobConfigMagic = PostboxProtocolTag32(0x8F3A27C1u, 0x02u);
 constexpr uint32_t PostboxJobConfigVersion = 6;
-constexpr uint32_t PostboxJobBatchMagic = 0x9B4D62E5;
+constexpr uint32_t PostboxJobBatchMagic = PostboxProtocolTag32(0x9B4D62E5u, 0x03u);
 constexpr uint32_t PostboxJobBatchVersion = 4;
-constexpr uint64_t PostboxJobDoneMagic = 0xA7C3E91D5B28F064ull;
+constexpr uint64_t PostboxJobDoneMagic = PostboxProtocolTag64(0xA7C3E91D5B28F064ull, 0x04u);
 
-// Runtime-decoded protocol tags so binaries omit the plaintext immediates;
-// the wire values are unchanged.
-constexpr uint32_t kTagMask32 = 0xA5A5F00Du;
-constexpr uint64_t kTagMask64 = 0x9E3779B97F4A7C15ull;
+// Runtime-decoded protocol tags so binaries omit the plaintext immediates.
+constexpr uint32_t kTagMask32 = PostboxProtocolTag32(0xA5A5F00Du, 0x11u);
+constexpr uint64_t kTagMask64 = PostboxProtocolTag64(0x9E3779B97F4A7C15ull, 0x12u);
 #if defined(_MSC_VER)
 #define PB_NOINLINE __declspec(noinline)
 #elif defined(__clang__) || defined(__GNUC__)

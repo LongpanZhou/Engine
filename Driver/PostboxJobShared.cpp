@@ -12,15 +12,19 @@
 
 extern "C" _IMAGE_DOS_HEADER __ImageBase;
 
-// Taking &__ImageBase as a C address materializes an absolute .refptr slot in
-// .rdata and a DIR64 relocation. A RIP-relative LEA yields the same runtime
-// image base with no absolute pointer in the image. The job-only driver build
-// uses clang, so the GNU-style inline asm form is available.
+// A RIP-relative LEA to __ImageBase yields the runtime view base with no
+// absolute pointer slot or DIR64 relocation. MSVC compiles &__ImageBase to the
+// RIP-relative form directly; the GNU-style inline asm form gives the same
+// result under clang.
 static uint64_t RuntimeImageBase()
 {
+#if defined(_MSC_VER)
+    return (uint64_t) (uintptr_t) &__ImageBase;
+#else
     uint64_t Base;
     __asm__("leaq __ImageBase(%%rip), %0" : "=r"(Base));
     return Base;
+#endif
 }
 
 static void PostboxWipe(void* Data, size_t Size)

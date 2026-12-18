@@ -1515,6 +1515,40 @@ static void TestDecodeKiProcessorBlockVa()
     CHECK(out == kpb);
 }
 
+static void TestKernelRuntimeHelpers()
+{
+    uint16_t group = 0xFFFF;
+    uint8_t number = 0xFF;
+    CHECK(mapload::DecodeTscAuxProcessorNumber(0u, &group, &number));
+    CHECK(group == 0 && number == 0);
+    CHECK(mapload::DecodeTscAuxProcessorNumber(0x0000000Au, &group, &number));
+    CHECK(group == 0 && number == 10);
+    CHECK(mapload::DecodeTscAuxProcessorNumber(0x00000203u, &group, &number));
+    CHECK(group == 2 && number == 3);
+    CHECK(mapload::DecodeTscAuxProcessorNumber(0x0000FF3Fu, &group, &number));
+    CHECK(group == 255 && number == 63);
+    CHECK(!mapload::DecodeTscAuxProcessorNumber(0x00010000u, &group, &number));
+    CHECK(group == 0 && number == 0);
+    CHECK(!mapload::DecodeTscAuxProcessorNumber(0xFFFFFFFFu, &group, &number));
+    CHECK(!mapload::DecodeTscAuxProcessorNumber(0xAu, nullptr, &number));
+    CHECK(!mapload::DecodeTscAuxProcessorNumber(0xAu, &group, nullptr));
+
+    CHECK(mapload::IsKernelPointerAligned(0xFFFF800000000000ull, 0x10));
+    CHECK(mapload::IsKernelPointerAligned(0xFFFFFFFFFFFFF000ull, 0x1000));
+    CHECK(mapload::IsKernelPointerAligned(0xFFFF800000000008ull, 0x8));
+    CHECK(!mapload::IsKernelPointerAligned(0xFFFF800000000008ull, 0x10));
+    CHECK(!mapload::IsKernelPointerAligned(0xFFFF7FFFFFFFFFF0ull, 0x10));
+    CHECK(!mapload::IsKernelPointerAligned(0x0000000000000000ull, 8));
+    CHECK(!mapload::IsKernelPointerAligned(0xFFFF800000000000ull, 0));
+    CHECK(!mapload::IsKernelPointerAligned(0xFFFF800000000000ull, 0xC));
+
+    CHECK(mapload::IsValidKernelLockValue(0));
+    CHECK(mapload::IsValidKernelLockValue(1));
+    CHECK(!mapload::IsValidKernelLockValue(2));
+    CHECK(!mapload::IsValidKernelLockValue(0x100000000ull));
+    CHECK(!mapload::IsValidKernelLockValue(~0ull));
+}
+
 static void TestWorkspaceRootWalk()
 {
     // The walk starts at the executable's directory and returns the parent of
@@ -1844,6 +1878,7 @@ static void RunMaploadUnitTests()
     TestSelectViewConfigRva();
     TestExtractPteBasesFromCode();
     TestDecodeKiProcessorBlockVa();
+    TestKernelRuntimeHelpers();
     TestWorkspaceRootWalk();
 
     TestZeroSectionByName();

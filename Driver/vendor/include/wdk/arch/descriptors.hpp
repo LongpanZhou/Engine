@@ -6,6 +6,9 @@
 #include <iterator>
 
 namespace arch {
+#if defined(_MSC_VER)
+#pragma pack(push, 1)
+#endif
     template <typename T>
     struct descriptor_table_first {
         std::uint16_t limit{};
@@ -58,7 +61,10 @@ namespace arch {
         iterator end() const {
             return iterator(static_cast<T*>(base), size());
         }
-    } __attribute__((packed));
+    } WDK_PACKED;
+#if defined(_MSC_VER)
+#pragma pack(pop)
+#endif
 
     static_assert(sizeof(descriptor_table_first<address>) == 10, "arch::descriptor_table_first size is incorrect");
     // using global_descriptor_table = descriptor_table_first</*segment descriptors*/>
@@ -88,7 +94,7 @@ namespace arch {
             offset_mid = (addr >> 16) & 0xFFFF;
             offset_high = (addr >> 32) & 0xFFFFFFFF;
         }
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(interrupt_descriptor) == 16, "arch::interrupt_descriptor size is incorrect");
 

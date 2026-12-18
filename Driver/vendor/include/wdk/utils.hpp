@@ -9,7 +9,13 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(_MSC_VER)
+#define ALWAYS_INLINE __forceinline
+#define WDK_PACKED
+#else
 #define ALWAYS_INLINE __attribute__((always_inline)) inline
+#define WDK_PACKED __attribute__((packed))
+#endif
 
 #define BEGIN_INTEL_SYNTAX ".intel_syntax noprefix;"
 #define END_INTEL_SYNTAX ".att_syntax;"

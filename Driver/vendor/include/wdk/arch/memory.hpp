@@ -273,7 +273,7 @@ namespace arch {
         friend constexpr auto operator<=>(const is_address auto& lhs, const address& rhs) {
             return static_cast<address>(lhs) <=> rhs;
         }
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(address) == sizeof(std::uint64_t), "arch::address size is incorrect");
 
@@ -294,7 +294,7 @@ namespace arch {
         std::uint64_t ignored2              : 7 {};
         std::uint64_t memory_protection_key : 4 {};
         std::uint64_t execute_disable       : 1 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(page_entry_4kb) == sizeof(std::uint64_t), "arch::page_entry_4kb size is incorrect");
 
@@ -317,7 +317,7 @@ namespace arch {
         std::uint64_t ignored2              : 7 {};
         std::uint64_t memory_protection_key : 4 {};
         std::uint64_t execute_disable       : 1 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(page_entry_2mb) == sizeof(std::uint64_t), "arch::page_entry_2mb size is incorrect");
 
@@ -340,7 +340,7 @@ namespace arch {
         std::uint64_t ignored2              : 7 {};
         std::uint64_t memory_protection_key : 4 {};
         std::uint64_t execute_disable       : 1 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     static_assert(sizeof(page_entry_1gb) == sizeof(std::uint64_t), "arch::page_entry_1gb size is incorrect");
 

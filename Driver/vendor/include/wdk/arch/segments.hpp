@@ -13,7 +13,7 @@ namespace arch {
         std::uint16_t requestor_privilege_level : 2 {};
         table_indicator table                   : 1 {};
         std::uint16_t index                     : 13 {};
-    } __attribute__((packed));
+    } WDK_PACKED;
 
     struct segment_attributes {
         MAKE_SCALAR_CONVERTIBLE(segment_attributes, std::uint16_t)

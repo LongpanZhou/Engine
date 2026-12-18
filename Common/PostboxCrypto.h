@@ -103,13 +103,15 @@ inline void ChaCha20Block(uint8_t out[64], const uint8_t key[32],
 {
     uint32_t st[16];
     // The standard "expand 32-byte k" sigma is stored masked so the mapped
-    // image does not carry the plaintext crypto constant. The volatile mask
-    // stops the compiler from folding the XOR back to the original dwords.
-    volatile uint32_t SigmaMask = 0x5A5A5A5Au;
-    st[0] = 0x3B2A223Fu ^ SigmaMask;
-    st[1] = 0x697A3E34u ^ SigmaMask;
-    st[2] = 0x23387768u ^ SigmaMask;
-    st[3] = 0x317A3F2Eu ^ SigmaMask;
+    // image does not carry the plaintext crypto constant. The build-keyed
+    // volatile mask stops the compiler from folding the XOR back to the
+    // original dwords and rotates both immediates per build.
+    constexpr uint32_t kSigmaMask = PostboxProtocolTag32(0x5A5A5A5Au, 0x14u);
+    volatile uint32_t SigmaMask = kSigmaMask;
+    st[0] = (0x61707865u ^ kSigmaMask) ^ SigmaMask;
+    st[1] = (0x3320646Eu ^ kSigmaMask) ^ SigmaMask;
+    st[2] = (0x79622D32u ^ kSigmaMask) ^ SigmaMask;
+    st[3] = (0x6B206574u ^ kSigmaMask) ^ SigmaMask;
     for (uint32_t i = 0; i < 8; ++i)
         st[4 + i] = Load32LE(key + 4 * i);
     st[12] = counter;
@@ -219,12 +221,14 @@ inline void SipHashInit(SipHashState* s, const uint8_t key[16])
     const uint64_t k0 = Load64LE(key);
     const uint64_t k1 = Load64LE(key + 8);
     // SipHash-2-4 IVs are stored masked so the plaintext constants are not
-    // emitted as immediates. The volatile load keeps the XOR at runtime.
-    volatile uint64_t SipMask = 0x9E3779B97F4A7C15ull;
-    s->V0 = (0xed5814dc0f391960ull ^ SipMask) ^ k0;
-    s->V1 = (0xfa580bd8112e1378ull ^ SipMask) ^ k1;
-    s->V2 = (0xf24e1edc112f0e74ull ^ SipMask) ^ k0;
-    s->V3 = (0xea521ddb063e1966ull ^ SipMask) ^ k1;
+    // emitted as immediates. The build-keyed volatile load keeps the XOR at
+    // runtime and rotates the encoded constants and mask per build.
+    constexpr uint64_t kSipMask = PostboxProtocolTag64(0x9E3779B97F4A7C15ull, 0x15u);
+    volatile uint64_t SipMask = kSipMask;
+    s->V0 = (0x736F6D6570736575ull ^ kSipMask) ^ SipMask ^ k0;
+    s->V1 = (0x646F72616E646F6Dull ^ kSipMask) ^ SipMask ^ k1;
+    s->V2 = (0x6C7967656E657261ull ^ kSipMask) ^ SipMask ^ k0;
+    s->V3 = (0x7465646279746573ull ^ kSipMask) ^ SipMask ^ k1;
     s->Total = 0;
     s->NBuf = 0;
     for (uint32_t i = 0; i < 8; ++i)
