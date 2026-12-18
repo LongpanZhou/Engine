@@ -683,6 +683,40 @@ static void TestConfigParserFull()
           && cfg.pauseAfterMap);
 }
 
+static void TestConfigProviderConfig()
+{
+    mapload::Config cfg{};
+    const char* json =
+        "{"
+        "  \"provider\": {"
+        "    \"reader\": {\"file\": \"reader.sys\", \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"service\": \"readerSvc\"},"
+        "    \"writer\": {\"file\": \"writer.sys\", \"sha256\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"service\": \"writerSvc\", \"device\": \"\\\\\\\\.\\\\WriterDevice\"},"
+        "    \"oracle\": {\"file\": \"oracle.sys\", \"sha256\": \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\", \"service\": \"oracleSvc\"}"
+        "  }"
+        "}";
+    mapload::Parser p(json);
+    CHECK(p.ParseObject(cfg));
+    CHECK(cfg.provider.Complete());
+    CHECK(cfg.provider.reader.file == "reader.sys");
+    CHECK(cfg.provider.reader.service == "readerSvc");
+    CHECK(cfg.provider.reader.device.empty());
+    CHECK(cfg.provider.writer.file == "writer.sys");
+    CHECK(cfg.provider.writer.device == "\\\\.\\WriterDevice");
+    CHECK(cfg.provider.oracle.service == "oracleSvc");
+
+    mapload::Config empty{};
+    CHECK(!empty.provider.Complete());
+
+    mapload::Config partial{};
+    mapload::Parser q("{\"provider\": {\"reader\": {\"file\": \"reader.sys\"}}}");
+    CHECK(q.ParseObject(partial));
+    CHECK(!partial.provider.Complete());
+
+    mapload::Config bad{};
+    mapload::Parser r("{\"provider\": {\"reader\": {\"file\": }}}");
+    CHECK(!r.ParseObject(bad));
+}
+
 static void TestConfigParserDefaults()
 {
     mapload::Config cfg{};
@@ -925,8 +959,8 @@ static void TestInHouseFormat()
 
     char path[MAX_PATH];
     CHECK(mapload::inh::FormatS(path, sizeof(path), "%s\\%s",
-                                "C:\\drivers", "reader.sys") > 0);
-    CHECK(std::strcmp(path, "C:\\drivers\\reader.sys") == 0);
+                                "C:\\drivers", "provider.sys") > 0);
+    CHECK(std::strcmp(path, "C:\\drivers\\provider.sys") == 0);
     CHECK(mapload::inh::FormatS(path, sizeof(path),
                                 "%s\\mapload\\providers\\%s",
                                 "C:\\Program Files", "a.sys") > 0);
@@ -1860,6 +1894,7 @@ static void RunMaploadUnitTests()
     TestMapImageValidation();
 
     TestConfigParserFull();
+    TestConfigProviderConfig();
     TestConfigParserDefaults();
     TestConfigParserUnknownKey();
     TestConfigParserTrailingGarbage();
