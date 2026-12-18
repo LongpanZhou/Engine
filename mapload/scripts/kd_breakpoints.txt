@@ -1,0 +1,38 @@
+$$
+$$ KernelForge KD breakpoint kit - apply to a live open_kd_session BEFORE the risky run.
+$$
+$$ Breakpoints are session-scoped: the debugger inserts them, and they are gone
+$$ when the session closes or the target reboots. Apply after every attach.
+$$
+$$ There is NO dump workflow. Analyze at the breakpoint, never from MEMORY.DMP.
+$$
+$$ Workflow:
+$$   1. open_kd_session("net:port=50001,key=1.2.3.4")
+$$   2. run_kd_command(session_id, "$<<workspace>\\mapload\\scripts\\kd_breakpoints.txt")
+$$   3. run_kd_command(session_id, "g")            <- target runs again
+$$   4. run the test in the guest (vmrun ...)
+$$   5. on bugcheck the debugger stops at nt!KeBugCheckEx:
+$$        !analyze -v
+$$        kb
+$$        r
+$$        g                                        <- resume the guest
+$$
+
+.echo === KernelForge breakpoints: installing ===
+
+$$ Stop on every bugcheck. This is the analysis point: registers, stack and the
+$$ faulting context are all still live. Do not continue until inspected.
+bp nt!KeBugCheckEx ".echo *** BUGCHECK - stopped at KeBugCheckEx ***; r; kb; .echo run: !analyze -v ; kb ; then g"
+
+$$ Kernel access violations that reach the trap before a bugcheck.
+sxe -c ".echo *** ACCESS VIOLATION - stopped ***; r; kb" av
+
+$$ Driver loads: prints the image and caller, then continues automatically.
+bp nt!MmLoadSystemImage ".echo *** IMAGE LOAD ***; r rcx; kb 8; g"
+
+$$ Pool frees: uncomment when chasing a use-after-free.
+$$ bp nt!ExFreePoolWithTag ".echo *** FREE ***; r rcx; kb 6; g"
+
+.echo === KernelForge breakpoints: installed ===
+$$ bl    - list breakpoints
+$$ bc *  - clear all

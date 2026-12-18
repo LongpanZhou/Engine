@@ -45,13 +45,13 @@
 #endif
 #include <windows.h>
 
-#include "../../../mapload/controller/controller.h"
-#include "../../../KernelForge/include/kforge_library.h"
-#include "../../../KernelForge/include/kforge_driver.h"
-#include "../../../mapload/controller/config.h"
-#include "../../../mapload/controller/inhouse_format.h"
-#include "../../../mapload/controller/pure.h"
-#include "../../../mapload/mapper/orphan_sweep.h"
+#include "../../mapload/controller/controller.h"
+#include "../../KernelForge/include/kforge_library.h"
+#include "../../KernelForge/include/kforge_driver.h"
+#include "../../mapload/controller/config.h"
+#include "../../mapload/controller/inhouse_format.h"
+#include "../../mapload/controller/pure.h"
+#include "../../mapload/mapper/orphan_sweep.h"
 
 // --- Host stubs ----------------------------------------------------------
 // map.cpp/config.cpp call Log() directly; the tests never exercise the
@@ -210,8 +210,8 @@ bool IsMapped(uint64_t kva) { return g_Heap.Translate(kva, 1) != nullptr; }
 // Deliberately no `_strtoui64` remap: the MSVC C++ runtime provides it natively
 // (and mapload already compiles cleanly there).
 
-#include "../../../mapload/mapper/map.cpp"
-#include "../../../mapload/controller/config.cpp"
+#include "../../mapload/mapper/map.cpp"
+#include "../../mapload/controller/config.cpp"
 
 // ---------------------------------------------------------------------------
 // Micro harness
